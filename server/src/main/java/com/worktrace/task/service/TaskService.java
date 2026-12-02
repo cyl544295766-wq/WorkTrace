@@ -17,12 +17,10 @@ import com.worktrace.task.entity.BizTaskLog;
 import com.worktrace.task.mapper.BizTaskLogMapper;
 import com.worktrace.task.mapper.BizTaskMapper;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
-import java.util.ArrayDeque;
-import java.util.Deque;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -35,6 +33,14 @@ import java.util.Set;
  * <p>任务范围（task_scope）：查询按范围过滤；子任务创建时强制继承父任务范围；
  * 普通更新不改范围（传入不同值 400）；范围变更只能整棵子树迁移（事务保证一致）。
  * 范围只是当前用户内部的分组，user_id 隔离不变。
+ *
+ * <p><b>并发一致性</b>：新增子任务 / 整树迁移 / 级联删除都会改变任务树结构，三者统一经
+ * {@link TaskTreeLocks} 在事务内先锁「起点所在树的顶层任务行」再做锁内复核——
+ * 同一棵树的结构写操作完全串行，杜绝「读父范围 → 父被迁移/删除 → 再写子任务」的竞态。
+ * 三条路径的事务都显式 {@code isolation = READ_COMMITTED}：RC 下范围锁定读不加间隙锁
+ * （后代收集的锁不会泄漏并卡住无关任务树的 INSERT），且普通读逐语句当前读
+ * （不存在 RR 快照过期）。普通字段更新不改结构与范围，无需抢锁。
+ * 详见 TaskTreeLocks 类注释。
  */
 @Service
 public class TaskService {
@@ -45,17 +51,32 @@ public class TaskService {
 
     private final BizTaskMapper bizTaskMapper;
     private final BizTaskLogMapper bizTaskLogMapper;
+    private final TaskTreeLocks taskTreeLocks;
 
-    public TaskService(BizTaskMapper bizTaskMapper, BizTaskLogMapper bizTaskLogMapper) {
+    public TaskService(BizTaskMapper bizTaskMapper, BizTaskLogMapper bizTaskLogMapper,
+                       TaskTreeLocks taskTreeLocks) {
         this.bizTaskMapper = bizTaskMapper;
         this.bizTaskLogMapper = bizTaskLogMapper;
+        this.taskTreeLocks = taskTreeLocks;
     }
 
     /** 默认分类（前端未传时） */
     private static final String DEFAULT_CATEGORY = "OTHER";
 
-    /** 新增任务，归属会话用户；parentId 非空时校验父任务归属与范围，非法则 400 */
+    /**
+     * 新增任务，归属会话用户；parentId 非空时校验父任务归属与范围，非法则 400。
+     *
+     * <p>并发安全：子任务路径先 {@link TaskTreeLocks#lockTree} 锁住父任务所在整棵树，
+     * 在锁内读取父范围再 INSERT——与整树迁移、删父互斥，不存在「读到旧范围/父已删再插入」
+     * 的窗口；校验与插入同事务，失败整体回滚。
+     *
+     * <p>RC 隔离（范围扫描无间隙锁、普通读逐语句当前读）；INSERT 也包进
+     * {@link TaskTreeLocks#guard}——撞锁超时/死锁返回 429 而不是通用 500，且回滚不留残留。
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public BizTask create(Long userId, TaskCreateReq req) {
+        // 会话级行锁等待上限：顶层新增不走 lockTree，但 INSERT 同样可能在锁上等待
+        taskTreeLocks.prepareSession();
         BizTask task = new BizTask();
         task.setUserId(userId);
         task.setTitle(req.title());
@@ -74,8 +95,8 @@ public class TaskService {
         // 层级：父任务必须存在且属于当前用户（防把子任务挂到别人名下）；
         // 子任务强制继承父任务范围——显式传入不一致的范围一律 400，禁止跨范围挂接。
         if (req.parentId() != null) {
-            BizTask parent = bizTaskMapper.selectOne(
-                    wrapsOwned(userId).eq(BizTask::getId, req.parentId()));
+            // 锁住父任务所在整棵树后再读范围：与整树迁移/删父互斥，读到的父范围即最终值
+            BizTask parent = taskTreeLocks.lockTree(userId, req.parentId());
             if (parent == null) {
                 throw new BizException(Result.BAD_REQUEST, "父任务不存在或无权操作");
             }
@@ -86,7 +107,7 @@ public class TaskService {
                         "子任务范围必须与父任务一致，不允许跨范围挂接父子任务");
             }
             task.setParentId(req.parentId());
-            task.setTaskScope(parentScope); // 继承父任务范围
+            task.setTaskScope(parentScope); // 继承父任务范围（锁内读取，不会与迁移交错）
         } else {
             // 顶层任务：用请求范围，缺省 COMPANY（旧客户端不传也按公司任务处理）
             task.setTaskScope(TaskScope.normalize(req.taskScope()));
@@ -96,7 +117,9 @@ public class TaskService {
         task.setCreateTime(now);
         task.setUpdateTime(now);
 
-        bizTaskMapper.insert(task);
+        // INSERT 也可能在锁上等待（间隙锁/死锁）：纳入统一翻译——1205/1213 → 429 明确提示，
+        // 其余异常原样抛出；抛出后 @Transactional 整体回滚，不残留任务
+        TaskTreeLocks.guard(() -> bizTaskMapper.insert(task));
         return task;
     }
 
@@ -109,35 +132,28 @@ public class TaskService {
      * 删除任务（仅本人）——<b>级联删除全部后代</b>（前端提示"及其子任务"）。
      * 按 parent_id 逐层收集后代 id，最后一并 DELETE；userId 过滤保证只删自己的。
      *
+     * <p>并发安全：先锁住该任务所在整棵树再收集与删除——新增子任务在同一把锁上互斥，
+     * 不存在「收集完后代才插入的新任务躲过 DELETE 变成孤儿」的窗口；
+     * 任务与跟进记录同事务删除，失败整体回滚。RC 隔离：后代收集的范围锁定读不加间隙锁，
+     * 不会把锁泄漏到无关任务树。
+     *
      * @return true 删除成功；false 任务不存在或非本人
      */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public boolean delete(Long userId, Long id) {
-        BizTask target = bizTaskMapper.selectOne(wrapsOwned(userId).eq(BizTask::getId, id));
+        BizTask target = taskTreeLocks.lockTree(userId, id);
         if (target == null) {
             return false;
         }
-        // BFS 收集后代（Set 防脏数据成环导致死循环）
-        Set<Long> ids = new HashSet<>();
-        ids.add(id);
-        Deque<Long> frontier = new ArrayDeque<>();
-        frontier.add(id);
-        while (!frontier.isEmpty()) {
-            List<BizTask> children = bizTaskMapper.selectList(
-                    wrapsOwned(userId).in(BizTask::getParentId, frontier));
-            frontier.clear(); // 逐层推进：下一轮只查本轮新发现的孩子，否则队列只增不减会死循环
-            for (BizTask child : children) {
-                if (ids.add(child.getId())) {
-                    frontier.add(child.getId());
-                }
-            }
-        }
-        boolean removed = bizTaskMapper.delete(Wrappers.<BizTask>lambdaQuery()
+        // 锁内逐层收集后代（当前读，读到的是加锁时刻的整棵子树；Set 防脏数据成环导致死循环）
+        Set<Long> ids = taskTreeLocks.collectSubtree(userId, id);
+        boolean removed = TaskTreeLocks.guard(() -> bizTaskMapper.delete(Wrappers.<BizTask>lambdaQuery()
                 .eq(BizTask::getUserId, userId)
-                .in(BizTask::getId, ids)) > 0;
+                .in(BizTask::getId, ids))) > 0;
         if (removed) {
             // 级联删除任务的跟进记录（ids 已由 user_id 圈定，无需再过滤）
-            bizTaskLogMapper.delete(Wrappers.<BizTaskLog>lambdaQuery()
-                    .in(BizTaskLog::getTaskId, ids));
+            TaskTreeLocks.guard(() -> bizTaskLogMapper.delete(Wrappers.<BizTaskLog>lambdaQuery()
+                    .in(BizTaskLog::getTaskId, ids)));
         }
         return removed;
     }
@@ -276,19 +292,24 @@ public class TaskService {
     /**
      * 整棵子树范围迁移：顶层任务及其全部后代一起改范围，子任务不能单独跨范围。
      *
-     * <p>事务保证成功或失败一致（BFS 读 + 单条 UPDATE 在同一事务内；UPDATE 单语句本身原子）。
-     * userId 过滤贯穿 BFS 与 UPDATE，跨用户 id 查不到也不会被改。
+     * <p>事务保证成功或失败一致（锁树 + 收集 + 单条 UPDATE 在同一事务内；UPDATE 单语句本身原子）。
+     * userId 过滤贯穿收集与 UPDATE，跨用户 id 查不到也不会被改。
+     *
+     * <p>并发安全：先锁住该任务所在整棵树——与新增子任务、删父在同一把顶层锁上互斥。
+     * 迁移期间不可能有新子任务插进收集结果之外；加锁后复核到的「子任务/已在此范围」
+     * 都是锁内最新状态，幂等判断不会与另一次迁移交错。
+     * RC 隔离：后代收集的范围锁定读不加间隙锁，持锁期间不会卡住无关任务树的新增。
      *
      * @param id          被迁移的顶层任务 id；直接传入子任务 id 返回 400
      * @param targetScope 目标范围（已校验合法）
      * @return 实际更新行数；已是目标范围返回 0（幂等）
      * @throws BizException(404) 任务不存在或非本人
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public int migrateScope(Long userId, Long id, String targetScope) {
         // 目标范围校验放在最前：非法值在任何查询/写入之前 400（Controller @Pattern 之外的纵深防御）
         String scope = TaskScope.normalize(targetScope);
-        BizTask target = bizTaskMapper.selectOne(wrapsOwned(userId).eq(BizTask::getId, id));
+        BizTask target = taskTreeLocks.lockTree(userId, id);
         if (target == null) {
             throw new BizException(Result.NOT_FOUND, "任务不存在或无权操作");
         }
@@ -297,31 +318,18 @@ public class TaskService {
                     "子任务不能单独调整范围，请迁移所属顶层任务及其全部子任务");
         }
         if (scope.equals(normalizeScope(target.getTaskScope()))) {
-            return 0; // 已在目标范围：幂等 no-op
+            return 0; // 已在目标范围：幂等 no-op（锁内读到的即最新范围）
         }
 
-        // BFS 收集整棵子树（与 delete 同一套逐层推进 + Set 防脏数据成环）
-        Set<Long> ids = new HashSet<>();
-        ids.add(id);
-        Deque<Long> frontier = new ArrayDeque<>();
-        frontier.add(id);
-        while (!frontier.isEmpty()) {
-            List<BizTask> children = bizTaskMapper.selectList(
-                    wrapsOwned(userId).in(BizTask::getParentId, frontier));
-            frontier.clear();
-            for (BizTask child : children) {
-                if (ids.add(child.getId())) {
-                    frontier.add(child.getId());
-                }
-            }
-        }
+        // 锁内逐层收集整棵子树（当前读 + 预锁，与 delete 同一套逐层推进 + Set 防脏数据成环）
+        Set<Long> ids = taskTreeLocks.collectSubtree(userId, id);
 
         BizTask upd = new BizTask();
         upd.setTaskScope(scope);
         upd.setUpdateTime(LocalDateTime.now());
-        return bizTaskMapper.update(upd, Wrappers.<BizTask>lambdaUpdate()
+        return TaskTreeLocks.guard(() -> bizTaskMapper.update(upd, Wrappers.<BizTask>lambdaUpdate()
                 .eq(BizTask::getUserId, userId)
-                .in(BizTask::getId, ids));
+                .in(BizTask::getId, ids)));
     }
 
     /** 归属过滤条件（user_id = 当前会话用户） */

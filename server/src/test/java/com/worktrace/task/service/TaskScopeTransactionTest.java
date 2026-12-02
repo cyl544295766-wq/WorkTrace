@@ -108,7 +108,8 @@ class TaskScopeTransactionTest {
                         throw e.getCause();
                     }
                 });
-        ProxyFactory proxy = new ProxyFactory(new TaskService(mapper, mock(BizTaskLogMapper.class)));
+        ProxyFactory proxy = new ProxyFactory(
+                new TaskService(mapper, mock(BizTaskLogMapper.class), new TaskTreeLocks(mapper)));
         proxy.setProxyTargetClass(true);
         proxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(dataSource),
                 new AnnotationTransactionAttributeSource()));

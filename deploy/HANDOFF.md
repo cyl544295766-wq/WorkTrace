@@ -1,8 +1,22 @@
 # WorkTrace 发布交接
 
-更新日期：2026-11-26（Asia/Shanghai）。本文件记录**任务双范围（公司任务/个人任务）**的交付范围；上一轮首页改进与更早记录见文末沿革，历史八项优化的提示词和当时验证边界见根目录 `优化提示词与核实清单.txt`，历史结果不代表当前环境已重新验收。
+更新日期：2026-12-02（Asia/Shanghai）。本文件最新一节记录**任务树并发一致性**的交付；上一轮**任务双范围（公司任务/个人任务）**记录紧随其后；首页改进与更早记录见文末沿革，历史八项优化的提示词和当时验证边界见根目录 `优化提示词与核实清单.txt`，历史结果不代表当前环境已重新验收。
 
-## 本次改动（任务双范围 task_scope）
+## 本次改动（任务树并发一致性）
+
+状态：2026-12-02 本地验收通过，用户已授权提交、推送及部署；本次无数据库结构迁移。实际发布结果将在完成后补充。
+
+- **问题**：新增子任务（先读父范围再 INSERT）、整树范围迁移（先 BFS 再 UPDATE）、级联删除（先 BFS 再 DELETE）三条改变任务树结构的写路径此前没有跨请求互斥——并发交错会产生父子范围不一致、跨用户父子关联、父被删后残留的孤儿任务。仅给方法加 `@Transactional` 只保证单请求原子、不互斥；仅前端禁用按钮挡不住多端并发；单机 Java 锁挡不住多实例部署。
+- **机制（新增统一组件 `TaskTreeLocks`）**：三条结构写路径都在同一个 Spring 事务内先对「起点所在任务树的**顶层任务行**」加 `SELECT ... FOR UPDATE` 行锁（锚点），之后整棵树的读写都在锁内完成：
+  - **锚点唯一**：同树的新增/迁移/删除在顶层行上完全串行。
+  - **事务隔离 READ_COMMITTED（两处验收缺口的修复点）**：三条路径 `@Transactional` 显式声明 RC。① 间隙锁：RR 下 `idx_biz_task_parent` 上的范围锁定读会加 next-key/间隙锁，锁范围会盖到索引里相邻的、属于无关任务树的条目，把无关树的 INSERT 卡到超时（已实测复现：树 A 后代收集完成、尚未 UPDATE 时，树 B 的新增 5s 超时）；RC 下锁定读与范围扫描只锁读到的记录、不加间隙锁，「不同任务树互不阻塞」才真正成立。② 快照过期：RC 下普通读逐语句都是当前读，不存在 RR 一致性快照「锚点前建立、锁内读到旧数据」的问题——锁内读到的始终是最新已提交数据，不因隔离级别降低而读旧。
+  - **稳定锁序防死锁**：一律「先顶层行，再按 id 升序锁祖先路径与后代行」；普通字段更新只锁单行且不等待其他锁，全系统不存在互相持等的锁环。
+  - **锁内复核**：锚点前的普通读只作定位提示；拿到锚点后复核——起点已删 → 按各操作语义返回 400/404/false（并发下的正确结果，不重试硬闯）；起点还在 → 父链必然齐全（parent_id 不可变、删除必整棵子树），此刻读到的父范围即最终值，据此写入绝不会与迁移/删除交错。
+  - **明确失败不静默（含 INSERT）**：会话级 `innodb_lock_wait_timeout=5s`（默认 50s 会挂死前端）；行锁等待超时（1205）与死锁（1213）统一翻译为 `429「任务正在被其他操作修改，请稍后重试」`，经 `GlobalExceptionHandler` 原样透传 body.code。翻译由 `TaskTreeLocks.guard` 统一负责，并包住**所有可能等待的语句**：锚点/路径锁定读、后代收集、整树 UPDATE/DELETE，以及**新增路径的 INSERT**——此前 INSERT 未包，撞锁会以 `CannotAcquireLockException` 冒到全局兜底变成通用 500；非锁冲突异常（唯一键冲突等）不满足识别条件，原样抛出、语义不变。
+- **改动文件**：新增 `server/src/main/java/com/worktrace/task/service/TaskTreeLocks.java`（锚点锁定、会话准备 `prepareSession`、锁内子树收集、`guard` 异常翻译）与测试 `TaskTreeConcurrencyTest.java`、`TaskTreeLocksGuardTest.java`；`TaskService.java`（三条路径 `@Transactional(isolation = READ_COMMITTED)`，`create`/`delete` 补事务并接入锁机制，`create` 补 `prepareSession` 与 INSERT guard，BFS 下沉为 `collectSubtree`）；`BizTaskMapper.java`（新增会话语句 `setLockWaitTimeout`）。对外错误码、提示文案、幂等返回 0、跨用户 404、子任务单独迁移 400、跨范围挂接 400 等行为契约全部保持不变；不改结构与范围的普通 `update` 不抢锁。
+- **剩余限制**：手工改出的跨用户 parent_id / parent_id 环属脏数据——按「最高可达节点、环内最小 id」锚定保证互斥与不死循环，但不提供跨用户一致性保证（API 层本就拒绝跨用户挂接）；同树结构操作串行排队（临界区为毫秒级）；RC 与 5s 等待上限只作用于这三条多语句事务（连接池连接会保留 5s 上限，对无锁等待请求无感），其余读写均为单语句自动提交、隔离级别无感；未做多实例部署压测与生产量级数据验证。
+
+## 上一轮改动（任务双范围 task_scope）
 
 - **数据结构**：`biz_task.task_scope`、`biz_report.task_scope` 新增列（`VARCHAR(16) NOT NULL DEFAULT 'COMPANY'`，取值 COMPANY/PERSONAL，独立字段不复用 `category`）。迁移脚本 `server/db/14_task_scope.sql` 幂等（缺列才加、绝不全表回写，后建 PERSONAL 不会被改回），生产操作手册 `deploy/MIGRATION-task-scope.md`。
 - **任务管理页**：顶部「公司任务/个人任务」切换（默认公司任务），切换后树/统计/搜索/筛选/分页/批量/空态全部限定当前范围；未保存行内编辑先冲刷、分页勾选编辑态重置、`createLatestGuard` 丢弃晚返回的旧范围响应。行操作新增「调范围」走 `PUT /api/tasks/{id}/scope` 整棵子树迁移并提示受影响条数（子任务不能单独迁移，`@Transactional` 失败整体回滚）。
@@ -13,7 +27,14 @@
 
 ## 验证记录（按证据等级分层）
 
-### 本轮复核（2026-11-26）
+### 本轮复核（2026-12-02，任务树并发一致性）
+
+- **后端测试 58/58**：`TaskServiceTest` 20 + `InsightServiceTest` 19（单元，mock，无库）+ `TaskScopeTransactionTest` 3 + `TaskTreeConcurrencyTest` 10（真实 MySQL）+ `TaskTreeLocksGuardTest` 6（guard 翻译单元测试），`BUILD SUCCESS`、mvn 退出码 0。运行方式见 `server/src/test/README.md`。
+- **并发验收场景**（隔离随机库 `worktrace_tree_test_<UUID>`，Spring 事务代理 + `DriverManagerDataSource` 每操作独立连接 + CountDownLatch 在 Mapper 调用点确定性钉住交错）：①新增子任务×整树迁移 ②不同层级新增×迁移 ③同树两次迁移 ④新增子任务×删父 ⑤不同用户/不同树隔离（收集前窗口）⑥同用户无关树在「后代收集完成、未 UPDATE」窗口新增 ⑦不同用户在同窗口顶层新增 ⑧INSERT 阶段人为制造锁等待 → 429 且无残留 ⑨锁等待超时必须显式 429 ⑩删除中途失败整树回滚。每场景断言无孤儿任务、无跨用户父子、无父子范围不一致；等待原因由 `performance_schema.data_lock_waits` 条件轮询确认，不使用固定 sleep。
+- **阴性对照（回归有效性，共三次，均恢复后全绿）**：临时去掉 `TaskTreeLocks` 三处 `FOR UPDATE` → 4 个互斥场景失败；临时去掉三处 RC 隔离（回退 RR）→ 恰好⑥⑦失败（无关树新增被间隙锁卡 5s 返回 429，复现验收缺口）；临时去掉 INSERT 的 guard → ⑧失败（`CannotAcquireLockException` 漏成非 429）。
+- **边界**：全程只连本机临时容器（127.0.0.1:13317，随机库名结束即删），未连接 `work_system`/生产库，未读取其他项目凭据，未调用真实 AI；未在生产量级数据与多实例部署下压测。
+
+### 此前本地复核（2026-11-26，任务双范围）
 
 - **后端测试 42/42**：`InsightServiceTest` 19 项 + `TaskServiceTest` 20 项单元测试全部通过；另有 `TaskScopeTransactionTest` 3 项真实 MySQL 集成测试通过。包括直接传子任务 ID 拒绝、同范围子任务也不能绕过顶层校验。
 - **真实事务回滚**：在新建临时 MySQL 容器的随机独立测试库中，通过 Spring 事务代理 + 真实 MyBatis Mapper 执行 UPDATE 后抛异常，确认父/子/孙范围全部恢复；成功迁移保持其他用户及任务字段不变。未连接现有业务库或生产库，运行方法见 `server/src/test/README.md`。
@@ -52,7 +73,7 @@
 
 ## 发布记录
 
-### 本次：任务双范围
+### 上一轮：任务双范围
 
 2026-11-26 14:55 数据库迁移完成，14:56 应用发布成功（Asia/Shanghai）。源码提交 `0169139d632206aad96b67c997037ea37e4df33b`；本记录随后以独立文档提交更新并推送，线上二进制对应上述源码提交。
 

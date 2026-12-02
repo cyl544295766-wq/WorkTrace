@@ -93,7 +93,7 @@ class TaskServiceTest {
             lastWrapper = inv.getArgument(1);
             return 1;
         });
-        service = new TaskService(mapper, mock(BizTaskLogMapper.class));
+        service = new TaskService(mapper, mock(BizTaskLogMapper.class), new TaskTreeLocks(mapper));
     }
 
     /* ── 新增：缺省范围 / 显式范围 / 子任务继承 / 跨范围拒绝 ── */
