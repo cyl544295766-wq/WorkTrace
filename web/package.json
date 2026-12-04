@@ -12,7 +12,8 @@
     "type-check": "vue-tsc --noEmit",
     "test:focus": "node --test scripts/test-focus-tasks.mjs",
     "test:scope": "node --test scripts/test-latest-guard.mjs scripts/test-task-scope.mjs",
-    "test": "npm run test:focus && npm run test:scope",
+    "test:save": "node --test scripts/test-save-order.mjs",
+    "test": "npm run test:focus && npm run test:scope && npm run test:save",
     "preview": "vite preview"
   },
   "dependencies": {

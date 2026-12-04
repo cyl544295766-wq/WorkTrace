@@ -2,6 +2,7 @@ package com.worktrace.task.service;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.AbstractWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.worktrace.common.api.Result;
 import com.worktrace.common.exception.BizException;
@@ -50,6 +51,8 @@ class TaskServiceTest {
 
     /** 最近一次被 mock 捕获的查询/更新 wrapper（断言 SQL 条件用） */
     private AbstractWrapper<?, ?, ?> lastWrapper;
+    /** 最近一次 update 的 UpdateWrapper（update 之后还会回读 selectOne，lastWrapper 会被覆盖） */
+    private AbstractWrapper<?, ?, ?> lastUpdateWrapper;
     private BizTask selectOneResult;
     private final Deque<List<BizTask>> selectListResults = new ArrayDeque<>();
     private BizTask inserted;
@@ -66,6 +69,7 @@ class TaskServiceTest {
     void setUp() {
         mapper = mock(BizTaskMapper.class);
         lastWrapper = null;
+        lastUpdateWrapper = null;
         selectOneResult = null;
         selectListResults.clear();
         inserted = null;
@@ -91,6 +95,7 @@ class TaskServiceTest {
         when(mapper.update(any(BizTask.class), any())).thenAnswer(inv -> {
             updatedEntity = inv.getArgument(0);
             lastWrapper = inv.getArgument(1);
+            lastUpdateWrapper = inv.getArgument(1);
             return 1;
         });
         service = new TaskService(mapper, mock(BizTaskLogMapper.class), new TaskTreeLocks(mapper));
@@ -150,7 +155,7 @@ class TaskServiceTest {
     void updateWithoutScopeKeepsOriginalScope() {
         selectOneResult = task(7L, TaskScope.PERSONAL);
         BizTask updated = service.update(USER, new TaskUpdateReq(7L, "新标题", null, null, null,
-                null, null, null, null, null, null));
+                null, null, null, null, null, null, null));
         assertNotNull(updated);
         assertNull(updatedEntity.getTaskScope(), "普通更新不得写入 task_scope（未传 = 保留原值）");
     }
@@ -160,7 +165,7 @@ class TaskServiceTest {
         selectOneResult = task(7L, TaskScope.PERSONAL);
         BizException e = assertThrows(BizException.class, () -> service.update(USER,
                 new TaskUpdateReq(7L, null, null, null, null, null, null, null, null, null,
-                        TaskScope.COMPANY)));
+                        TaskScope.COMPANY, null)));
         assertEquals(Result.BAD_REQUEST, e.getCode());
         assertTrue(e.getMessage().contains("迁移"), "改范围必须提示走整树迁移：" + e.getMessage());
         verify(mapper, never()).update(any(BizTask.class), any());
@@ -170,8 +175,50 @@ class TaskServiceTest {
     void updateRejectsUnknownScopeValue() {
         selectOneResult = task(7L, TaskScope.COMPANY);
         BizException e = assertThrows(BizException.class, () -> service.update(USER,
-                new TaskUpdateReq(7L, null, null, null, null, null, null, null, null, null, "SHARED")));
+                new TaskUpdateReq(7L, null, null, null, null, null, null, null, null, null,
+                        "SHARED", null)));
         assertEquals(Result.BAD_REQUEST, e.getCode());
+    }
+
+    /* ── 明确清空（clearFields）：未提交=保留原值、清空=SET NULL、冲突与未知字段 400 ── */
+
+    @Test
+    void updateClearFieldsGeneratesSetNullAndKeepsUnsentFields() {
+        selectOneResult = task(7L, TaskScope.COMPANY);
+        BizTask updated = service.update(USER, new TaskUpdateReq(7L, null, null, null, null,
+                null, null, null, null, null, null, List.of("planDate", "actualHours")));
+        assertNotNull(updated);
+        // 未提交字段只走实体（NOT_NULL 不写入）；清空字段必须落到 wrapper 的 SET NULL 子句
+        assertNull(updatedEntity.getPlanDate(), "未提交的字段不得由实体写入（未提交=保留）");
+        assertNull(updatedEntity.getActualHours());
+        String sqlSet = ((LambdaUpdateWrapper<?>) lastUpdateWrapper).getSqlSet();
+        assertNotNull(sqlSet, "clearFields 必须生成 SET 子句");
+        assertTrue(sqlSet.contains("plan_date"), "清空计划日期应生成 SET plan_date：" + sqlSet);
+        assertTrue(sqlSet.contains("actual_hours"), "清空工时应生成 SET actual_hours：" + sqlSet);
+        assertTrue(lastUpdateWrapper.getSqlSegment().contains("user_id"), "清空同样必须限 userId");
+    }
+
+    @Test
+    void updateRejectsUnknownClearField() {
+        selectOneResult = task(7L, TaskScope.COMPANY);
+        BizException e = assertThrows(BizException.class, () -> service.update(USER,
+                new TaskUpdateReq(7L, null, null, null, null, null, null, null, null, null,
+                        null, List.of("title"))));
+        assertEquals(Result.BAD_REQUEST, e.getCode());
+        assertTrue(e.getMessage().contains("清空"), "必须说明清空前缀问题：" + e.getMessage());
+        verify(mapper, never()).update(any(BizTask.class), any());
+    }
+
+    @Test
+    void updateRejectsClearWithValueConflict() {
+        selectOneResult = task(7L, TaskScope.COMPANY);
+        BizException e = assertThrows(BizException.class, () -> service.update(USER,
+                new TaskUpdateReq(7L, null, null, null, null, null,
+                        java.time.LocalDate.of(2026, 12, 3), null, null, null, null,
+                        List.of("planDate"))));
+        assertEquals(Result.BAD_REQUEST, e.getCode());
+        assertTrue(e.getMessage().contains("冲突"), "既给值又清空必须提示冲突：" + e.getMessage());
+        verify(mapper, never()).update(any(BizTask.class), any());
     }
 
     /* ── 查询：范围过滤（缺省 COMPANY）+ 游标分页 ── */

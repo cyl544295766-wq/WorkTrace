@@ -164,7 +164,9 @@ public class TaskService {
     }
 
     /**
-     * 部分更新（仅本人）。DTO 为空的字段不写入（MP 按 NOT_NULL 生成 SET）。
+     * 部分更新（仅本人）。DTO 为 null 的字段不写入（MP 按 NOT_NULL 生成 SET）——
+     * 「未提交 = 保留原值」；明确清空走 {@code clearFields}（白名单 planDate/actualHours，
+     * 由 {@link #applyClearFields} 生成 SET NULL；未知字段名或与值冲突一律 400）。
      *
      * <p>完成时间 finish_time 为派生字段：状态首次变为已完成(2)时打当前时间戳
      * （重复保存已完成不刷新）；移出已完成时清空。清空 null 须走 UpdateWrapper
@@ -212,12 +214,44 @@ public class TaskService {
         } else if (newStatus != 2 && old.getFinishTime() != null) {
             wrapper.set(BizTask::getFinishTime, null); // 移出已完成：清空
         }
+        applyClearFields(req, wrapper);
 
         int affected = bizTaskMapper.update(upd, wrapper);
         if (affected == 0) {
             return null;
         }
         return bizTaskMapper.selectOne(wrapsOwned(userId).eq(BizTask::getId, req.id()));
+    }
+
+    /**
+     * 明确清空：把 {@code clearFields} 声明的列写成 NULL（实体 null 会被 NOT_NULL 策略忽略，
+     * 必须走 UpdateWrapper#set）。白名单外字段名、或同一字段既给值又要求清空 → 400，
+     * 绝不静默忽略——否则前端会以为清掉了、回读却还在。
+     */
+    private static void applyClearFields(TaskUpdateReq req, LambdaUpdateWrapper<BizTask> wrapper) {
+        if (req.clearFields() == null || req.clearFields().isEmpty()) {
+            return;
+        }
+        for (String field : req.clearFields()) {
+            switch (field) {
+                case "planDate" -> {
+                    if (req.planDate() != null) {
+                        throw new BizException(Result.BAD_REQUEST,
+                                "字段 planDate 同时提供了值与清空声明，语义冲突");
+                    }
+                    wrapper.set(BizTask::getPlanDate, null);
+                }
+                case "actualHours" -> {
+                    if (req.actualHours() != null) {
+                        throw new BizException(Result.BAD_REQUEST,
+                                "字段 actualHours 同时提供了值与清空声明，语义冲突");
+                    }
+                    wrapper.set(BizTask::getActualHours, null);
+                }
+                default -> throw new BizException(Result.BAD_REQUEST,
+                        "不支持清空的字段：" + field + "（仅支持 planDate、actualHours）");
+            }
+        }
     }
 
     /** 分页参数上限：页大小 500（与前端拉全量循环口径一致），页码 1-1000（防超大 OFFSET 扫描） */

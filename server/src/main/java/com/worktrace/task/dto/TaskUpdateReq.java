@@ -8,10 +8,12 @@ import jakarta.validation.constraints.Size;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.List;
 
 /**
  * 更新任务请求（PUT /api/tasks）。
- * <b>部分更新</b>：字段为空则不修改（MyBatis-Plus 按 NOT_NULL 策略生成 SET）。
+ * <b>部分更新</b>：字段为 null 则不修改（MyBatis-Plus 按 NOT_NULL 策略生成 SET）——
+ * 「未提交」与「清空」由此区分：想把列写成 NULL 必须走 {@code clearFields} 显式声明。
  * id 必填；归属校验（id + user_id）在 Service 完成。
  */
 public record TaskUpdateReq(
@@ -54,6 +56,15 @@ public record TaskUpdateReq(
          * 防止单节点改范围把个人任务改回公司任务或造成父子范围不一致。
          */
         @Pattern(regexp = "COMPANY|PERSONAL", message = "任务范围须为 COMPANY 或 PERSONAL")
-        String taskScope
+        String taskScope,
+
+        /**
+         * 明确清空的字段列表（空/null=不执行任何清空）。
+         *
+         * <p>与「字段未提交」的区别：未提交（null）= 保留原值；列入本列表 = 把该列写成 NULL。
+         * 白名单：planDate（计划日期）、actualHours（实际工时）；白名单外的字段名 400 拒绝，
+         * 不静默忽略。同一字段既给了非空值又要求清空 → 400（语义冲突）。
+         */
+        List<String> clearFields
 ) {
 }

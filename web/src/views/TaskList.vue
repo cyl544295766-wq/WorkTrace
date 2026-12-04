@@ -216,55 +216,192 @@ function fmtTime(s: string): string {
   return s ? s.replace('T', ' ').slice(0, 16) : ''
 }
 
-/** 可编辑字段序列化——快照 diff 用：任一字段变化即该行需回写 */
-function serialize(t: Task): string {
-  return [t.title, t.category, t.status, t.priority, t.progress, t.planDate, t.hours, t.isKey].join('')
+/** 可持久化字段集合：快照基线与待保存补丁共用（逐字段比较，避免拼接串产生歧义 diff） */
+type SavedRow = Pick<
+  Task,
+  'title' | 'category' | 'status' | 'priority' | 'progress' | 'planDate' | 'hours' | 'isKey'
+>
+
+/** 当前行的可持久化字段值（diff 基线） */
+function savedFields(t: Task): SavedRow {
+  return {
+    title: t.title,
+    category: t.category,
+    status: t.status,
+    priority: t.priority,
+    progress: t.progress,
+    planDate: t.planDate,
+    hours: t.hours,
+    isKey: t.isKey,
+  }
 }
-function snapshot(): Map<number, string> {
-  const m = new Map<number, string>()
+
+function snapshot(): Map<number, SavedRow> {
+  const m = new Map<number, SavedRow>()
   const walk = (list: Task[]) =>
     list.forEach((t) => {
-      m.set(t.id, serialize(t))
+      m.set(t.id, savedFields(t))
       walk(t.children)
     })
   walk(tasks.value)
   return m
 }
 
-/**
- * 把本地变更回写服务端：只 PUT 快照之后有差异的行
- * （覆盖内联编辑、勾选级联出的父状态派生、删除后剩余父级的状态漂移）。
- * 回写失败 → 以服务端为准重建视图（错误 toast 已由 request.ts 统一弹）。
+/** 逐字段 diff：只返回本操作真正改动的字段（无基线 = 全字段，兼容旧行为） */
+function changedFields(t: Task, baseline?: SavedRow): Partial<SavedRow> | null {
+  if (!baseline) return savedFields(t)
+  const diff: Partial<SavedRow> = {}
+  if (t.title !== baseline.title) diff.title = t.title
+  if (t.category !== baseline.category) diff.category = t.category
+  if (t.status !== baseline.status) diff.status = t.status
+  if (t.priority !== baseline.priority) diff.priority = t.priority
+  if (t.progress !== baseline.progress) diff.progress = t.progress
+  if (t.planDate !== baseline.planDate) diff.planDate = t.planDate
+  if (t.hours !== baseline.hours) diff.hours = t.hours
+  if (t.isKey !== baseline.isKey) diff.isKey = t.isKey
+  return Object.keys(diff).length > 0 ? diff : null
+}
+
+/* ── 保存协调：同一任务串行排队 + 字段级补丁 + 失败保留重试 ──────────────
+ * 旧实现 Promise.all 并发提交整行：同一任务的旧请求晚完成会把后一次修改覆盖回旧值
+ * （实测：页面显示高优先级、库里存成低优先级）。新规则：
+ *  1) 同一任务的保存按提交顺序排队（saveChains），不同任务保持并发；
+ *  2) 只提交相对快照真正变化的字段（补丁）——未提交字段服务端按 NOT_NULL 保留原值；
+ *     planDate 被清空时带 clearFields 显式声明，区分「未提交」与「清空」；
+ *  3) 请求体在发送时定格；确认时只清除与已发送值相等的字段——飞行期间用户又改过的
+ *     值仍留在待保存，不被误标为已保存；
+ *  4) 失败不整页 reload：字段留在 pendingSaves、行打「未保存」徽标可点击重试，
+ *     旧失败回调不触碰已切换范围的新列表（epoch = scopeVersion 判定）。
  */
-async function persistDiff(before: Map<number, string>): Promise<void> {
-  const changed: Task[] = []
+/** 每任务待保存字段合并（发送后保留至确认；同一字段后来者覆盖先前者） */
+const pendingSaves = new Map<number, Partial<SavedRow>>()
+/** 每任务保存串行链：入队顺序 = 用户操作顺序；链尾自清理，避免无界增长 */
+const saveChains = new Map<number, Promise<void>>()
+/** 保存失败待重试的行（响应式：标题旁「未保存」徽标） */
+const failedSaves = ref(new Set<number>())
+/** 保存确认版本：列表读取跨越任何一次成功写入时，必须重新读取，不能应用旧快照。 */
+let confirmedSaveVersion = 0
+
+interface SaveDiffResult {
+  ok: boolean
+  failedIds: number[]
+}
+
+/**
+ * 把本地变更回写服务端：diff 出变更字段 → 合并进待保存 → 每任务排队发送。
+ * （覆盖内联编辑、勾选级联出的父状态派生、删除后剩余父级的状态漂移。）
+ * 失败不清空视图：字段保留待重试，错误提示由本函数与 request.ts 给出。
+ */
+async function persistDiff(before: Map<number, SavedRow>): Promise<SaveDiffResult> {
+  const epoch = scopeVersion
+  const touched: number[] = []
   const walk = (list: Task[]) =>
     list.forEach((t) => {
-      if (before.get(t.id) !== serialize(t)) changed.push(t)
+      const diff = changedFields(t, before.get(t.id))
+      if (diff) {
+        // 待保存合并：同一字段连续修改以最后一次为准；不同字段各自保留、互不覆盖
+        pendingSaves.set(t.id, { ...pendingSaves.get(t.id), ...diff })
+        touched.push(t.id)
+      }
       walk(t.children)
     })
   walk(tasks.value)
-  if (changed.length === 0) return
-  try {
-    await Promise.all(
-      changed.map(async (t) => {
-        const upd = await httpPut<ApiTask>('/tasks', {
-          id: t.id,
-          title: t.title,
-          category: t.category,
-          status: STATUS_TO_API[t.status],
-          priority: PRIORITY_TO_API[t.priority],
-          progress: t.progress,
-          planDate: t.planDate || null,
-          actualHours: t.hours,
-          isKey: t.isKey,
-        })
-        // 完成时间由后端派生（状态→已完成打戳/移出清空），回写本地视图即时可见
-        t.finishTime = upd?.finishTime ?? ''
-      }),
+  if (touched.length === 0) return { ok: true, failedIds: [] }
+
+  // 同一任务串行（链式排队），不同任务并发
+  const results = await Promise.all(touched.map((id) => enqueueSave(id, epoch)))
+  const failedIds = results.filter((r) => !r.ok).map((r) => r.id)
+  if (failedIds.length > 0) {
+    ElMessage.warning(
+      `${failedIds.length} 项修改尚未保存，已保留在列表中；点击行内「未保存」标记或再次编辑即可重试`,
     )
+  }
+  return { ok: failedIds.length === 0, failedIds }
+}
+
+/** 把某任务的待保存补丁按顺序发出：同一任务同时只有一个在途请求 */
+function enqueueSave(id: number, epoch: number): Promise<{ id: number; ok: boolean }> {
+  const prev = saveChains.get(id) ?? Promise.resolve()
+  const run = prev.then(() => flushTaskSave(id, epoch))
+  const tail = run.then(() => {
+    if (saveChains.get(id) === tail) {
+      saveChains.delete(id)
+      // 链收尾时仍有待保存字段（且没有更新的链接手）→ 视为未保存，给徽标供重试
+      if (pendingSaves.has(id)) failedSaves.value.add(id)
+    }
+  })
+  saveChains.set(id, tail)
+  return run
+}
+
+/** 发送一个任务的待保存补丁；失败保留字段并打「未保存」标记（绝不整页重载） */
+async function flushTaskSave(id: number, epoch: number): Promise<{ id: number; ok: boolean }> {
+  const pending = pendingSaves.get(id)
+  if (!pending) return { id, ok: true }
+  // 发送时定格本次提交的数据：浅拷贝补丁，只含待保存字段
+  const payload: Partial<SavedRow> = { ...pending }
+  const body = buildUpdateBody(id, payload)
+  try {
+    const upd = await httpPut<ApiTask>('/tasks', body)
+    confirmedSaveVersion++
+    // 确认：只清除与已发送值相等的字段——飞行期间的再次修改仍留在待保存（不误标已保存）
+    const remain = pendingSaves.get(id)
+    if (remain) {
+      for (const key of Object.keys(payload) as (keyof SavedRow)[]) {
+        if (remain[key] === (payload as SavedRow)[key]) delete remain[key]
+      }
+      if (Object.keys(remain).length === 0) pendingSaves.delete(id)
+    }
+    if (epoch === scopeVersion) {
+      // 只回写服务端派生字段（finishTime），绝不覆盖用户随后输入的内容
+      const row = findTask(id)
+      if (row) row.finishTime = upd?.finishTime ?? ''
+    }
+    if (!pendingSaves.has(id)) failedSaves.value.delete(id)
+    return { id, ok: true }
   } catch {
-    await loadTasks()
+    // 失败：字段原样留在 pendingSaves（发送不清除）→ 下次保存/重试都会带上
+    // 不整页 reload：旧失败回调不得清掉其他行或用户新输入的未保存修改
+    failedSaves.value.add(id)
+    return { id, ok: false }
+  }
+}
+
+/** 组装补丁请求体：只含待保存字段；planDate 清空用 clearFields 显式声明（区别于未提交） */
+function buildUpdateBody(id: number, p: Partial<SavedRow>): Record<string, unknown> {
+  const body: Record<string, unknown> = { id }
+  if (p.title !== undefined) body.title = p.title
+  if (p.category !== undefined) body.category = p.category
+  if (p.status !== undefined) body.status = STATUS_TO_API[p.status]
+  if (p.priority !== undefined) body.priority = PRIORITY_TO_API[p.priority]
+  if (p.progress !== undefined) body.progress = p.progress
+  if (p.planDate !== undefined) {
+    if (p.planDate) {
+      body.planDate = p.planDate
+    } else {
+      body.planDate = null
+      body.clearFields = ['planDate'] // 明确清空（null 本身是「未提交」语义）
+    }
+  }
+  if (p.hours !== undefined) body.actualHours = p.hours
+  if (p.isKey !== undefined) body.isKey = p.isKey
+  return body
+}
+
+/** 「未保存」徽标点击：把该行仍待保存的字段立即重试发送 */
+function retrySave(id: number): void {
+  if (!pendingSaves.has(id)) {
+    failedSaves.value.delete(id)
+    return
+  }
+  void enqueueSave(id, scopeVersion)
+}
+
+/** 回读/恢复视图时，把未保存字段重新落回同 id 的行（失败恢复不丢草稿；其他范围的行自然匹配不到） */
+function reapplyPendingSaves(): void {
+  for (const [id, fields] of pendingSaves) {
+    const row = findTask(id)
+    if (row) Object.assign(row, fields)
   }
 }
 
@@ -285,13 +422,21 @@ async function loadTasks(): Promise<void> {
   const seq = loadGuard.begin()
   loading.value = true
   try {
-    // 游标分页拉全量（无页数上限、按 id 去重），前端组树/筛选/级联都在内存做
-    const rows = await fetchAllTaskRows(taskScope.value)
-    if (!loadGuard.isCurrent(seq)) return // 过期响应：范围已切换，丢弃（新请求负责收尾 loading）
-    tasks.value = buildTree(rows.map(fromApi))
-    expandedIds.value = new Set() // 新数据默认全部收起
-    loadFailed.value = false
-    loadErrorMsg.value = ''
+    for (;;) {
+      const readVersion = confirmedSaveVersion
+      // 游标分页拉全量（无页数上限、按 id 去重），前端组树/筛选/级联都在内存做
+      const rows = await fetchAllTaskRows(taskScope.value)
+      if (!loadGuard.isCurrent(seq)) return // 旧范围或旧加载不再重试，由最新加载负责收尾
+      // 保存成功会清理 pendingSaves；仅重放待保存字段无法保护刚确认的新值。
+      // 包括分页读取中途的确认：先丢弃整份旧快照，重新回读再恢复仍待保存的草稿。
+      if (readVersion !== confirmedSaveVersion) continue
+      tasks.value = buildTree(rows.map(fromApi))
+      reapplyPendingSaves()
+      expandedIds.value = new Set() // 新数据默认全部收起
+      loadFailed.value = false
+      loadErrorMsg.value = ''
+      break
+    }
   } catch (e) {
     if (!loadGuard.isCurrent(seq)) return // 过期请求的失败不污染新范围状态
     console.error('loadTasks failed', e)
@@ -580,7 +725,7 @@ function progressColor(pct: number): string {
  * 把值落进 row.progress（否则 change 拿到旧值、且预览会被打回）。
  * 预览已改行值，故拖动前先记快照基线，change 时用基线算 diff 才能 PUT 出去。
  */
-let progressBaseline: Map<number, string> | null = null
+let progressBaseline: Map<number, SavedRow> | null = null
 
 function clampProgress(v: unknown): number {
   return Math.max(0, Math.min(100, Math.round(Number(v ?? 0))))
@@ -686,21 +831,22 @@ async function toggleDone(task: Task, done: boolean): Promise<void> {
   const before = snapshot()
   setLeaf(task, done)
   syncParents(tasks.value)
-  await persistDiff(before) // 叶子与被派生的父级一并回写
-  ElMessage.success(done ? '已标记为完成' : '已标记为未完成')
+  const saved = await persistDiff(before) // 叶子与被派生的父级一并回写
+  // 部分/全部保存失败时不得误报全部成功（persistDiff 已单独提示未保存项）
+  if (saved.ok) ElMessage.success(done ? '已标记为完成' : '已标记为未完成')
 }
 
 /** 重点标记切换：首页「重点任务」卡的数据源（走快照 diff 持久化） */
 async function toggleKey(row: Task): Promise<void> {
   const before = snapshot()
   row.isKey = row.isKey === 1 ? 0 : 1
-  await persistDiff(before)
+  const saved = await persistDiff(before)
   // 星标轻微弹跳反馈（响应式类名，随行样式一起下发）
   starPopId.value = row.id
   window.setTimeout(() => {
     if (starPopId.value === row.id) starPopId.value = null
   }, 320)
-  ElMessage.success(row.isKey === 1 ? '已设为重点，首页可见' : '已取消重点')
+  if (saved.ok) ElMessage.success(row.isKey === 1 ? '已设为重点，首页可见' : '已取消重点')
 }
 function findTask(id: number): Task | undefined {
   const walk = (list: Task[]): Task | undefined => {
@@ -959,8 +1105,8 @@ async function handleDelete(row: Task): Promise<void> {
   if (walk(tasks.value)) {
     if (selectedId.value === row.id) selectedId.value = null
     syncParents(tasks.value) // 被删节点的父级派生状态可能变化
-    await persistDiff(before)
-    ElMessage.success('已删除')
+    const saved = await persistDiff(before)
+    if (saved.ok) ElMessage.success('已删除')
   }
 }
 
@@ -1048,8 +1194,8 @@ async function batchSetDone(done: boolean): Promise<void> {
   const before = snapshot()
   rows.forEach((r) => setLeaf(r, done))
   syncParents(tasks.value)
-  await persistDiff(before)
-  ElMessage.success(`已将 ${rows.length} 个任务标记为${done ? '完成' : '未完成'}`)
+  const saved = await persistDiff(before)
+  if (saved.ok) ElMessage.success(`已将 ${rows.length} 个任务标记为${done ? '完成' : '未完成'}`)
   clearSelection()
 }
 
@@ -1059,8 +1205,10 @@ async function batchSetKey(key: 0 | 1): Promise<void> {
   if (!rows.length) return
   const before = snapshot()
   rows.forEach((r) => (r.isKey = key))
-  await persistDiff(before)
-  ElMessage.success(key === 1 ? `已将 ${rows.length} 个任务设为重点` : `已取消 ${rows.length} 个重点`)
+  const saved = await persistDiff(before)
+  if (saved.ok) {
+    ElMessage.success(key === 1 ? `已将 ${rows.length} 个任务设为重点` : `已取消 ${rows.length} 个重点`)
+  }
   clearSelection()
 }
 
@@ -1344,6 +1492,19 @@ async function batchDelete(): Promise<void> {
                   round
                 >
                   {{ doneCount(row as Task) }}/{{ (row as Task).children.length }} 子任务
+                </el-tag>
+                <!-- 保存失败待重试标记：点击立即重发该行仍未保存的字段（不吞失败、不丢草稿） -->
+                <el-tag
+                  v-if="failedSaves.has((row as Task).id)"
+                  class="task-title__unsaved"
+                  size="small"
+                  type="warning"
+                  effect="dark"
+                  round
+                  title="有修改尚未保存，点击重试"
+                  @click.stop="retrySave((row as Task).id)"
+                >
+                  未保存
                 </el-tag>
               </div>
             </div>
@@ -2273,6 +2434,18 @@ async function batchDelete(): Promise<void> {
   flex-shrink: 0;
   margin-left: 8px;
   font-weight: 400;
+}
+
+/* 「未保存」徽标：保存失败待重试，点击重发该行待保存字段 */
+.task-title__unsaved {
+  flex-shrink: 0;
+  margin-left: 8px;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.task-title__unsaved:hover {
+  filter: brightness(1.1);
 }
 
 /* ── 密度与交互细节 ──────────────────────── */

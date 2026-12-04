@@ -9,7 +9,7 @@ import ts from 'typescript'
 const source = readFileSync(new URL('../src/views/TaskList.vue', import.meta.url), 'utf8')
   .split('<script setup lang="ts">')[1].split('</script>')[0]
 const ast = ts.createSourceFile('TaskList.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
-const names = ['loadTasks', 'switchScope', 'addTask']
+const names = ['loadTasks', 'switchScope', 'addTask', 'reapplyPendingSaves']
 const declarations = names.map(name => {
   const node = ast.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name)
   assert.ok(node, `组件函数 ${name} 必须存在`)
@@ -38,7 +38,7 @@ function harness({ post, fetchRows = async () => [], persist = async () => {}, f
   const sent = []
   const ctx = vm.createContext({
     console,
-    scopeVersion: 0, scopeSwitchGuard: createLatestGuard(), loadGuard: createLatestGuard(),
+    scopeVersion: 0, confirmedSaveVersion: 0, scopeSwitchGuard: createLatestGuard(), loadGuard: createLatestGuard(),
     taskScope: { value: 'COMPANY' }, tasks: { value: [] }, loading: { value: false },
     loadFailed: { value: false }, loadErrorMsg: { value: '' },
     editing: { value: null }, titleDraft: { value: '' }, categoryInputMode: { value: false },
@@ -47,6 +47,7 @@ function harness({ post, fetchRows = async () => [], persist = async () => {}, f
     tableRef: { value: { setCurrentRow() {}, toggleRowExpansion() {} } },
     fromApi: value => value, buildTree: rows => rows,
     today: () => '2026-11-26', snapshot: () => new Map(), syncParents() {},
+    pendingSaves: new Map(),
     persistDiff: persist, flushPendingEdit: flush, fetchAllTaskRows: fetchRows,
     httpPost: (_url, body) => { sent.push(body); return post ? post(body) : Promise.resolve(row(1, body.taskScope)) },
   })

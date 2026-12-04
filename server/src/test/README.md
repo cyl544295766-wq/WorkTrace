@@ -8,7 +8,7 @@ mvn '-Dtest=TaskServiceTest,TaskTreeLocksGuardTest,InsightServiceTest' '-DargLin
 
 `TaskTreeLocksGuardTest` 是无数据库的单元测试，覆盖 `TaskTreeLocks.guard` 的翻译边界：MySQL 1205 等待超时 / 1213 死锁（及 Spring 翻译出的锁类异常）→ 明确 429；非锁冲突的 `DataAccessException`（如唯一键冲突）原样抛出、不被包装成 429；业务异常直接透传。
 
-`TaskScopeTransactionTest` 是可选的真实 MySQL 测试，默认跳过。它通过 Spring 事务代理和真实 MyBatis Mapper 验证：整树迁移、子任务拒绝，以及 UPDATE 实际执行后抛出异常时整树回滚。测试固定连接 `127.0.0.1`，必须指定非 3306 的临时端口；创建随机 `worktrace_scope_test_<UUID>` 库，结束时删除该库，不使用 `work_system`。
+`TaskScopeTransactionTest` 是可选的真实 MySQL 测试，默认跳过。它通过 Spring 事务代理和真实 MyBatis Mapper 验证：整树迁移、子任务拒绝、UPDATE 实际执行后抛出异常时整树回滚，以及普通更新的字段语义（未提交字段保留原值、`clearFields` 只清声明列为 NULL、清空校验失败不写库）。测试固定连接 `127.0.0.1`，必须指定非 3306 的临时端口；创建随机 `worktrace_scope_test_<UUID>` 库，结束时删除该库，不使用 `work_system`。
 
 `TaskTreeConcurrencyTest` 是同套环境变量与容器方案下的并发验收测试（随机库名前缀 `worktrace_tree_test_`，同样结束即删）。它用 CountDownLatch + Mapper 调用点暂停把并发交错钉死在危险窗口，共 10 个场景：新增子任务×整树迁移、不同层级新增×迁移、同树两次迁移、新增子任务×删父、不同用户/不同树隔离（收集前窗口）、**同用户与不同用户的无关树在「后代收集完成、未 UPDATE」窗口的新增不被阻塞**（依赖事务的 READ_COMMITTED：范围锁定读不加间隙锁，锁不泄漏到无关任务树）、**INSERT 阶段人为制造锁等待 → 明确 429 且无残留**、锁等待超时显式 429、删除中途失败整树回滚。每个场景都断言无孤儿任务、无跨用户父子、无父子范围不一致；等待原因由 `performance_schema.data_lock_waits` 条件轮询确认（不是固定 sleep）。三组阴性对照已验证测试非空跑：去掉行锁 → 4 个互斥场景失败；去掉 RC 隔离（回退 RR）→ 两个无关树场景失败（间隙锁卡 5s）；去掉 INSERT 的 guard → INSERT 场景失败（漏成非 429）。
 
