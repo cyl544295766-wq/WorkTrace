@@ -13,7 +13,9 @@
     "test:focus": "node --test scripts/test-focus-tasks.mjs",
     "test:scope": "node --test scripts/test-latest-guard.mjs scripts/test-task-scope.mjs",
     "test:save": "node --test scripts/test-save-order.mjs",
-    "test": "npm run test:focus && npm run test:scope && npm run test:save",
+    "test:logs": "node --test scripts/test-log-drawer.mjs",
+    "test:home": "node --test scripts/test-home-trend.mjs",
+    "test": "npm run test:focus && npm run test:scope && npm run test:save && npm run test:logs && npm run test:home",
     "preview": "vite preview"
   },
   "dependencies": {

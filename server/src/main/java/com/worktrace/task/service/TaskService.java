@@ -116,6 +116,12 @@ public class TaskService {
         LocalDateTime now = LocalDateTime.now();
         task.setCreateTime(now);
         task.setUpdateTime(now);
+        // A4：直接建成已完成 → 完成时间与本次创建使用同一统一时间值（进度已在上方强制 100）。
+        // 其他状态（含只传 progress=100 而未指定状态）finishTime 保持 NULL，状态语义不变；
+        // 首次转完成/重复保存/移出完成的时间派生仍只由 update 负责。
+        if (task.getStatus() == 2) {
+            task.setFinishTime(now);
+        }
 
         // INSERT 也可能在锁上等待（间隙锁/死锁）：纳入统一翻译——1205/1213 → 429 明确提示，
         // 其余异常原样抛出；抛出后 @Transactional 整体回滚，不残留任务

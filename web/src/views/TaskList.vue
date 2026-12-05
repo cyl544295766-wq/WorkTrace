@@ -747,59 +747,128 @@ async function commitProgress(row: Task, v: unknown): Promise<void> {
   await persistDiff(before)
 }
 
-/* ── 跟进记录抽屉（工作留痕时间线） ── */
+/* ── 跟进记录抽屉（工作留痕时间线） ──
+ * 快速切换任务时旧请求回调会晚返回：读取/新增/删除的回调必须校验
+ * 「发起时的抽屉版本 + 任务 ID + 抽屉仍打开」，否则旧响应会把 A 的记录
+ * 写进 B 的列表、清掉 B 的草稿或加载状态（A2）。
+ */
 const logDrawer = ref(false)
 const logTask = ref<Task | null>(null)
 const logs = ref<TaskLog[]>([])
 const logsLoading = ref(false)
+const logsError = ref(false)
 const logForm = ref<{ logType: TaskLogType; content: string }>({ logType: 'NOTE', content: '' })
+const logSaving = ref(false)
+/** 抽屉版本：每次打开递增——同任务关闭后重开（A→关→A）也换代，旧回调一律失效 */
+let logEpoch = 0
+/** 本次打开期间本地已确认的增删：用于把迟到的读取快照与本地事实对齐 */
+let sessionAdded: TaskLog[] = []
+let sessionRemoved = new Set<number>()
+
+/** 回调发起时的抽屉上下文是否仍是当前抽屉（版本 + 任务 + 开启状态三重校验） */
+function isLogCtxCurrent(epoch: number, taskId: number): boolean {
+  return logDrawer.value && epoch === logEpoch && logTask.value?.id === taskId
+}
 
 /** 打开某任务的跟进记录抽屉并拉取历史 */
 function openLogs(t: Task): void {
+  logEpoch += 1 // 使全部在途回调失效（覆盖 A→B→A 与关闭后重开）
   logTask.value = t
-  logForm.value = { logType: 'NOTE', content: '' }
+  logs.value = [] // 立即清除上一任务记录，不给旧列表留展示窗口
+  logsError.value = false
+  logForm.value = { logType: 'NOTE', content: '' } // 输入状态一并重置
+  logSaving.value = false // 上一任务在途提交不再持有本抽屉的提交状态
+  sessionAdded = []
+  sessionRemoved = new Set()
   logDrawer.value = true
   void loadLogs(t)
 }
 
 async function loadLogs(t: Task): Promise<void> {
+  const epoch = logEpoch
+  const taskId = t.id
   logsLoading.value = true
+  logsError.value = false
   try {
-    logs.value = (await httpGet<TaskLog[]>('/tasks/logs', { taskId: t.id })) ?? []
+    const rows = (await httpGet<TaskLog[]>('/tasks/logs', { taskId })) ?? []
+    if (!isLogCtxCurrent(epoch, taskId)) return // 迟到的旧读取：丢弃
+    // 本地已确认的增删对齐：读取请求先于新增/删除发出时，服务端快照
+    // 可能缺新记录或仍含已删记录——按本地事实修正，防止回退。
+    // 删除优先于新增缓存：sessionRemoved 里的 id 即使还在 sessionAdded
+    // （先增后删）也绝不再补回；补回时按 id 去重，保持服务端时间线顺序。
+    let merged = rows.filter((l) => !sessionRemoved.has(l.id))
+    for (const rec of sessionAdded) {
+      if (sessionRemoved.has(rec.id)) continue // 已确认删除 → 不补回
+      if (!merged.some((l) => l.id === rec.id)) merged.push(rec) // 按 id 唯一
+    }
+    logs.value = merged
   } catch {
+    if (!isLogCtxCurrent(epoch, taskId)) return // 旧请求失败不得标脏当前抽屉
+    logsError.value = true
     // 错误提示已由 request.ts 统一弹
   } finally {
-    logsLoading.value = false
+    if (isLogCtxCurrent(epoch, taskId)) logsLoading.value = false
   }
+}
+
+/** 读取失败后的重试（仅当前抽屉） */
+function retryLogs(): void {
+  if (logTask.value) void loadLogs(logTask.value)
 }
 
 async function addLog(): Promise<void> {
   const t = logTask.value
   if (!t) return
+  if (logSaving.value) return // 提交期间防重复点击
   const content = logForm.value.content.trim()
   if (!content) {
     ElMessage.warning('请填写跟进内容')
     return
   }
-  const created = await httpPost<TaskLog>('/tasks/logs', {
-    taskId: t.id,
-    logType: logForm.value.logType,
-    content,
-  }).catch(() => null)
-  if (!created) return
-  logs.value.push(created)
-  logForm.value.content = ''
-  ElMessage.success('已记录')
+  const epoch = logEpoch
+  const taskId = t.id
+  const logType = logForm.value.logType // 冻结任务 ID、类型与内容
+  logSaving.value = true
+  try {
+    const created = await httpPost<TaskLog>('/tasks/logs', { taskId, logType, content })
+    if (!isLogCtxCurrent(epoch, taskId)) return // 已切换/关闭/重开：不插入、不清草稿、不动加载与提交状态
+    // 按 id 唯一：POST 在途期间 GET 可能已先返回包含该记录的服务端快照，
+    // 迟到的 POST 成功回调不得对同一 id 再追加一条
+    if (!sessionRemoved.has(created.id) && !logs.value.some((l) => l.id === created.id)) {
+      logs.value.push(created)
+    }
+    if (!sessionAdded.some((r) => r.id === created.id)) sessionAdded.push(created)
+    // 类型与内容都仍是提交时的值才清空——请求期间只改类型、只改内容或
+    // 两者都改，草稿一律保留（提交体始终用发起时冻结的值）
+    if (logForm.value.logType === logType && logForm.value.content.trim() === content) {
+      logForm.value.content = ''
+    }
+    ElMessage.success('已记录')
+  } catch {
+    if (!isLogCtxCurrent(epoch, taskId)) return
+    ElMessage.error('跟进保存失败，草稿已保留') // 草稿原样保留，可直接重试
+  } finally {
+    if (isLogCtxCurrent(epoch, taskId)) logSaving.value = false
+  }
 }
 
 async function removeLog(log: TaskLog): Promise<void> {
+  const t = logTask.value
+  if (!t) return
+  const epoch = logEpoch
+  const taskId = t.id
   try {
     await httpDelete(`/tasks/logs/${log.id}`)
   } catch {
-    return // 失败已由 request.ts 弹错
+    return // 失败已由 request.ts 弹错，草稿与列表不动
   }
-  logs.value = logs.value.filter((l) => l.id !== log.id)
-  ElMessage.success('已删除')
+  sessionRemoved.add(log.id) // 供迟到读取对齐（id 全局唯一，跨任务过滤是无害空操作）
+  // 列表只在「抽屉仍打开且是同一任务」时动——跨任务的新抽屉不受旧删除回调影响；
+  // 同任务重开（版本已换）仍过滤，防止服务端已删的记录因迟到读取重新出现
+  if (logDrawer.value && logTask.value?.id === taskId) {
+    logs.value = logs.value.filter((l) => l.id !== log.id)
+    if (epoch === logEpoch) ElMessage.success('已删除') // 提示只给当前这次操作
+  }
 }
 
 /* ── 层级：子任务全完成 → 父任务自动勾选完成 ──
@@ -1764,7 +1833,7 @@ async function batchDelete(): Promise<void> {
           resize="none"
           placeholder="记录跟进内容…"
         />
-        <el-button type="primary" @click="addLog">保存记录</el-button>
+        <el-button type="primary" :loading="logSaving" @click="addLog">保存记录</el-button>
       </div>
 
       <el-divider />
@@ -1774,8 +1843,20 @@ async function batchDelete(): Promise<void> {
         element-loading-text="加载记录中…"
         element-loading-background="rgba(255, 255, 255, 0.75)"
       >
+        <!-- 读取失败：明确报错 + 重试，不把失败伪装成「暂无记录」空态 -->
+        <el-alert
+          v-if="logsError"
+          type="error"
+          :closable="false"
+          show-icon
+          title="跟进记录加载失败"
+        >
+          <template #default>
+            <el-button link type="primary" @click="retryLogs">重试</el-button>
+          </template>
+        </el-alert>
         <!-- 详情（跟进记录）首次加载：骨架屏占位 -->
-        <el-skeleton v-if="logsLoading && !logs.length" class="log-skeleton" animated :rows="4" />
+        <el-skeleton v-else-if="logsLoading && !logs.length" class="log-skeleton" animated :rows="4" />
         <el-timeline v-else-if="logs.length > 0" class="log-timeline">
           <el-timeline-item
             v-for="l in logs"

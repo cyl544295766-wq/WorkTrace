@@ -25,6 +25,7 @@ import org.springframework.transaction.interceptor.TransactionInterceptor;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -64,7 +65,7 @@ class TaskScopeTransactionTest {
         jdbc = new JdbcTemplate(dataSource);
         jdbc.execute("""
                 CREATE TABLE biz_task (
-                  id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL, title VARCHAR(255), content TEXT,
+                  id BIGINT PRIMARY KEY AUTO_INCREMENT, user_id BIGINT NOT NULL, title VARCHAR(255), content TEXT,
                   status INT NOT NULL, progress INT, priority INT, plan_date DATE, actual_hours DECIMAL(10,2),
                   parent_id BIGINT, category VARCHAR(32), is_key INT, task_scope VARCHAR(16) NOT NULL,
                   finish_time DATETIME(3), create_time DATETIME(3), update_time DATETIME(3)
@@ -202,6 +203,94 @@ class TaskScopeTransactionTest {
         assertEquals(Result.BAD_REQUEST, conflict.getCode());
         assertEquals(titleBefore, jdbc.queryForObject("SELECT title FROM biz_task WHERE id=10", String.class),
                 "校验失败不得写库");
+    }
+
+    /**
+     * A4：创建即已完成 → finish_time 落库且与 create_time 同源（真实回读，不是内存断言）；
+     * 待办/进行中/延期/缺省、仅传 progress=100 → finish_time 保持 NULL；子任务同样适用。
+     */
+    @Test
+    void createDoneTaskPersistsFinishTimeAndOtherStatusesKeepItNull() {
+        // 顶层直接建成已完成
+        BizTask done = service.create(100L, createReq(null, 2, null));
+        assertEquals(2, done.getStatus());
+        assertEquals(100, done.getProgress());
+        assertEquals(done.getCreateTime(), done.getFinishTime(), "返回实体：完成时间与创建同源");
+        assertEquals(1, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM biz_task WHERE id=? AND status=2 AND progress=100 "
+                        + "AND finish_time IS NOT NULL AND finish_time = create_time",
+                Integer.class, done.getId()),
+                "finish_time 必须落库且与 create_time 是同一时间值");
+
+        // 缺省/进行中/延期 + 仅传 progress=100：finish_time 必须为 NULL
+        BizTask pending = service.create(100L, createReq(null, null, null));
+        assertEquals(0, pending.getStatus(), "缺省状态 = 待办");
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM biz_task WHERE id=? AND finish_time IS NOT NULL",
+                Integer.class, pending.getId()));
+        BizTask progressOnly = service.create(100L, createReq(null, null, 100));
+        assertEquals(0, progressOnly.getStatus(), "只传 progress=100 不得改变状态语义");
+        assertEquals(100, progressOnly.getProgress());
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM biz_task WHERE id=? AND finish_time IS NOT NULL",
+                Integer.class, progressOnly.getId()));
+        for (int status : new int[]{1, 3}) {
+            BizTask other = service.create(100L, createReq(null, status, null));
+            assertEquals(status, other.getStatus());
+            assertEquals(0, jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM biz_task WHERE id=? AND finish_time IS NOT NULL",
+                    Integer.class, other.getId()), "status=" + status + " 的 finish_time 必须为 NULL");
+        }
+
+        // 子任务创建即已完成：同样落库，范围继承 COMPANY
+        BizTask child = service.create(100L, createReq(10L, 2, null));
+        assertNotNull(child.getFinishTime());
+        assertEquals(1, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM biz_task WHERE id=? AND finish_time = create_time AND task_scope='COMPANY'",
+                Integer.class, child.getId()), "子任务 finish_time 落库且范围继承不受影响");
+    }
+
+    /**
+     * A4 回归（真实 MySQL 回读）：首次转已完成打戳 → 重复保存不刷新 → 移出完成清成 NULL。
+     */
+    @Test
+    void updateFinishTimeStampsOnceThenClearsWhenMovedOut() {
+        assertNull(jdbc.queryForObject("SELECT finish_time FROM biz_task WHERE id=10", Object.class),
+                "种子任务初始无完成时间");
+
+        // 首次转已完成：落库打戳
+        BizTask stamped = service.update(100L, statusReq(10L, 2));
+        assertNotNull(stamped.getFinishTime(), "首次转已完成回读必须带完成时间");
+        LocalDateTime first = jdbc.queryForObject(
+                "SELECT finish_time FROM biz_task WHERE id=10", LocalDateTime.class);
+        assertNotNull(first, "finish_time 必须真实落库");
+        assertEquals(100, jdbc.queryForObject(
+                "SELECT progress FROM biz_task WHERE id=10", Integer.class).intValue(), "已完成强制进度 100");
+
+        // 重复保存已完成：不刷新
+        service.update(100L, statusReq(10L, 2));
+        LocalDateTime second = jdbc.queryForObject(
+                "SELECT finish_time FROM biz_task WHERE id=10", LocalDateTime.class);
+        assertEquals(first, second, "重复保存已完成不得刷新完成时间");
+
+        // 移出完成：清成 NULL（回读实体与库一致）
+        BizTask moved = service.update(100L, statusReq(10L, 0));
+        assertNotNull(moved);
+        assertNull(moved.getFinishTime(), "移出完成后回读实体的完成时间必须为空");
+        assertNull(jdbc.queryForObject("SELECT finish_time FROM biz_task WHERE id=10", Object.class),
+                "数据库中的 finish_time 必须被清成 NULL");
+        assertEquals(100, jdbc.queryForObject(
+                "SELECT progress FROM biz_task WHERE id=10", Integer.class).intValue(),
+                "移出完成不触碰未提交的进度（保持 100）");
+    }
+
+    private static com.worktrace.task.dto.TaskCreateReq createReq(Long parentId, Integer status, Integer progress) {
+        return new com.worktrace.task.dto.TaskCreateReq("A4 finish test", null, status, progress,
+                null, null, null, parentId, null, null, null);
+    }
+
+    private static TaskUpdateReq statusReq(Long id, Integer status) {
+        return new TaskUpdateReq(id, null, null, status, null, null, null, null, null, null, null, null);
     }
 
     private List<String> ownedScopes() {

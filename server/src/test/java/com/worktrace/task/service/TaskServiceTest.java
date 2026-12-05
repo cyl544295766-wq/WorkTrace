@@ -357,6 +357,96 @@ class TaskServiceTest {
         assertTrue(lastWrapper.getSqlSegment().contains("user_id"), "整树查询/更新都必须按 userId 过滤");
     }
 
+    /* ── A4：创建即已完成 → finishTime 派生；其他状态保持 NULL ── */
+
+    @Test
+    void createDoneTopLevelStampsFinishTimeSameAsCreateTime() {
+        BizTask t = service.create(USER, create(null, null, 2, null));
+        assertEquals(2, t.getStatus());
+        assertEquals(100, t.getProgress(), "直接建成已完成进度必须强制 100");
+        assertNotNull(t.getFinishTime(), "创建即已完成必须派生完成时间");
+        assertEquals(t.getCreateTime(), t.getFinishTime(), "完成时间与创建使用本次统一时间值");
+        assertNotNull(inserted.getFinishTime(), "完成时间必须随 INSERT 实体写入");
+        assertEquals(inserted.getCreateTime(), inserted.getFinishTime());
+    }
+
+    @Test
+    void createNonDoneStatusesLeaveFinishTimeNull() {
+        for (Integer status : new Integer[]{0, 1, 3}) {
+            inserted = null;
+            BizTask t = service.create(USER, create(null, null, status, null));
+            assertEquals(status.intValue(), t.getStatus());
+            assertNull(t.getFinishTime(), "status=" + status + " 不得派生完成时间");
+            assertNull(inserted.getFinishTime(), "INSERT 实体同样必须为 null");
+        }
+    }
+
+    @Test
+    void createDefaultStatusIsPendingWithNullFinishTime() {
+        BizTask t = service.create(USER, create(null, null, null, null));
+        assertEquals(0, t.getStatus(), "缺省状态 = 待办");
+        assertEquals(0, t.getProgress());
+        assertNull(t.getFinishTime());
+    }
+
+    @Test
+    void createProgressOnlyKeepsPendingStatusAndNullFinishTime() {
+        BizTask t = service.create(USER, create(null, null, null, 100));
+        assertEquals(0, t.getStatus(), "只传 progress=100 不得改变状态语义");
+        assertEquals(100, t.getProgress(), "进度按请求保留");
+        assertNull(t.getFinishTime(), "未指定已完成不得派生完成时间");
+    }
+
+    @Test
+    void createDoneChildStampsFinishTimeAndInheritsScope() {
+        selectOneResult = parent(TaskScope.COMPANY);
+        BizTask t = service.create(USER, create(1L, null, 2, null));
+        assertEquals(2, t.getStatus());
+        assertEquals(100, t.getProgress());
+        assertNotNull(t.getFinishTime(), "子任务创建即已完成同样必须派生完成时间");
+        assertEquals(t.getCreateTime(), t.getFinishTime());
+        assertEquals(TaskScope.COMPANY, t.getTaskScope(), "范围继承行为不受影响");
+        assertEquals(1L, t.getParentId());
+    }
+
+    /* ── A4 回归：update 完成时间派生（首次打戳 / 重复不刷新 / 移出清空） ── */
+
+    @Test
+    void updateFirstTransitionToDoneStampsFinishTimeAndForcesProgress() {
+        selectOneResult = task(7L, TaskScope.COMPANY); // status 0、finishTime null
+        service.update(USER, new TaskUpdateReq(7L, null, null, 2, null, null, null, null, null, null, null, null));
+        assertNotNull(updatedEntity.getFinishTime(), "首次转已完成必须打戳");
+        assertEquals(100, updatedEntity.getProgress(), "已完成强制进度 100");
+    }
+
+    @Test
+    void updateRepeatDoneDoesNotRefreshFinishTime() {
+        BizTask old = task(7L, TaskScope.COMPANY);
+        old.setStatus(2);
+        old.setProgress(100);
+        old.setFinishTime(LocalDateTime.of(2026, 12, 1, 10, 0, 0));
+        selectOneResult = old;
+        service.update(USER, new TaskUpdateReq(7L, null, null, 2, null, null, null, null, null, null, null, null));
+        assertNull(updatedEntity.getFinishTime(), "重复保存已完成不得刷新完成时间（实体 null = 不写入）");
+        String sqlSet = ((LambdaUpdateWrapper<?>) lastUpdateWrapper).getSqlSet();
+        assertTrue(sqlSet == null || !sqlSet.contains("finish_time"),
+                "重复保存不得触碰 finish_time 列：" + sqlSet);
+    }
+
+    @Test
+    void updateMoveOutDoneClearsFinishTimeThroughWrapper() {
+        BizTask old = task(7L, TaskScope.COMPANY);
+        old.setStatus(2);
+        old.setProgress(100);
+        old.setFinishTime(LocalDateTime.of(2026, 12, 1, 10, 0, 0));
+        selectOneResult = old;
+        service.update(USER, new TaskUpdateReq(7L, null, null, 0, null, null, null, null, null, null, null, null));
+        assertNull(updatedEntity.getFinishTime(), "移出完成：实体不打戳");
+        String sqlSet = ((LambdaUpdateWrapper<?>) lastUpdateWrapper).getSqlSet();
+        assertNotNull(sqlSet, "移出完成必须生成 SET 清空子句");
+        assertTrue(sqlSet.contains("finish_time"), "清空必须落到 finish_time 列：" + sqlSet);
+    }
+
     /* ── 夹具 ── */
 
     /** 物化 wrapper 后再取参数（MP 的 eq 参数是惰性 Supplier，getSqlSegment 才写入 params） */
@@ -383,6 +473,10 @@ class TaskServiceTest {
     }
 
     private static TaskCreateReq create(Long parentId, String scope) {
-        return new TaskCreateReq("新任务", null, null, null, null, null, null, parentId, null, null, scope);
+        return create(parentId, scope, null, null);
+    }
+
+    private static TaskCreateReq create(Long parentId, String scope, Integer status, Integer progress) {
+        return new TaskCreateReq("新任务", null, status, progress, null, null, null, parentId, null, null, scope);
     }
 }
