@@ -47,7 +47,7 @@ function harness({ post, fetchRows = async () => [], persist = async () => {}, f
     tableRef: { value: { setCurrentRow() {}, toggleRowExpansion() {} } },
     fromApi: value => value, buildTree: rows => rows,
     today: () => '2026-11-26', snapshot: () => new Map(), syncParents() {},
-    pendingSaves: new Map(),
+    pendingSaves: new Map(), sessionDeletedIds: new Set(), // B1：loadTasks 墓碑过滤
     persistDiff: persist, flushPendingEdit: flush, fetchAllTaskRows: fetchRows,
     httpPost: (_url, body) => { sent.push(body); return post ? post(body) : Promise.resolve(row(1, body.taskScope)) },
   })

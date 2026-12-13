@@ -121,6 +121,7 @@ function harness({ rows = [], httpPut, fetchRows } = {}) {
     tableRef: { value: { setCurrentRow() {}, toggleRowExpansion() {} } },
     failedSaves: { value: new Set() },
     pendingSaves: new Map(), saveChains: new Map(), rowDepth: new Map(),
+    sessionDeletedIds: new Set(), // B1：loadTasks 过滤已确认删除的墓碑 id
     STATUS_TO_API: { todo: 0, doing: 1, done: 2, delayed: 3 },
     PRIORITY_TO_API: { low: 1, medium: 2, high: 3 },
     httpPut,

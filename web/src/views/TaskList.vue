@@ -162,8 +162,11 @@ const syncBreaks = (): void => {
 syncBreaks()
 mqlHideFinish.addEventListener('change', syncBreaks)
 onBeforeUnmount(() => {
+  disposed = true // B1：页面已卸载——迟到的删除回调不再改动视图/弹提示
   mqlHideFinish.removeEventListener('change', syncBreaks)
 })
+/** 页面是否已卸载（B1 删除竞态保护：卸载后的迟到响应不得再碰状态） */
+let disposed = false
 
 /* ── 数据：真接口（GET /tasks/page 拉全量 → 前端按 parentId 组树 → 改动即时回写） ── */
 const tasks = ref<Task[]>([])
@@ -290,9 +293,13 @@ interface SaveDiffResult {
 /**
  * 把本地变更回写服务端：diff 出变更字段 → 合并进待保存 → 每任务排队发送。
  * （覆盖内联编辑、勾选级联出的父状态派生、删除后剩余父级的状态漂移。）
- * 失败不清空视图：字段保留待重试，错误提示由本函数与 request.ts 给出。
+ * 失败不清空视图：字段保留待保存，错误提示由本函数与 request.ts 给出。
+ * @param opts.warnUnsaved false = 调用方自行给出删除场景的合并提示（B1），默认 true 保持原提示
  */
-async function persistDiff(before: Map<number, SavedRow>): Promise<SaveDiffResult> {
+async function persistDiff(
+  before: Map<number, SavedRow>,
+  opts: { warnUnsaved?: boolean } = {},
+): Promise<SaveDiffResult> {
   const epoch = scopeVersion
   const touched: number[] = []
   const walk = (list: Task[]) =>
@@ -311,7 +318,7 @@ async function persistDiff(before: Map<number, SavedRow>): Promise<SaveDiffResul
   // 同一任务串行（链式排队），不同任务并发
   const results = await Promise.all(touched.map((id) => enqueueSave(id, epoch)))
   const failedIds = results.filter((r) => !r.ok).map((r) => r.id)
-  if (failedIds.length > 0) {
+  if (failedIds.length > 0 && opts.warnUnsaved !== false) {
     ElMessage.warning(
       `${failedIds.length} 项修改尚未保存，已保留在列表中；点击行内「未保存」标记或再次编辑即可重试`,
     )
@@ -362,7 +369,8 @@ async function flushTaskSave(id: number, epoch: number): Promise<{ id: number; o
   } catch {
     // 失败：字段原样留在 pendingSaves（发送不清除）→ 下次保存/重试都会带上
     // 不整页 reload：旧失败回调不得清掉其他行或用户新输入的未保存修改
-    failedSaves.value.add(id)
+    // B1：任务已被确认删除时缓存已清理（pendingSaves 无该 id）→ 不再打「未保存」徽标
+    if (pendingSaves.has(id)) failedSaves.value.add(id)
     return { id, ok: false }
   }
 }
@@ -416,7 +424,9 @@ const loadGuard = createLatestGuard()
 /** 区分离开后再返回同一范围；旧创建请求不能恢复旧列表或编辑状态。 */
 let scopeVersion = 0
 /** 保存行内编辑可能异步等待，只执行用户最后一次选择的范围切换。 */
-const scopeSwitchGuard = createLatestGuard()
+let scopeSwitchGuard = createLatestGuard()
+/** B1 本会话已确认删除的任务 id 墓碑：迟到的列表加载（含切回原范围的回读）绝不得把这些任务重新插回 */
+const sessionDeletedIds = new Set<number>()
 
 async function loadTasks(): Promise<void> {
   const seq = loadGuard.begin()
@@ -425,7 +435,9 @@ async function loadTasks(): Promise<void> {
     for (;;) {
       const readVersion = confirmedSaveVersion
       // 游标分页拉全量（无页数上限、按 id 去重），前端组树/筛选/级联都在内存做
-      const rows = await fetchAllTaskRows(taskScope.value)
+      const rows = (await fetchAllTaskRows(taskScope.value)).filter(
+        (r) => !sessionDeletedIds.has(r.id),
+      )
       if (!loadGuard.isCurrent(seq)) return // 旧范围或旧加载不再重试，由最新加载负责收尾
       // 保存成功会清理 pendingSaves；仅重放待保存字段无法保护刚确认的新值。
       // 包括分页读取中途的确认：先丢弃整份旧快照，重新回读再恢复仍待保存的草稿。
@@ -875,10 +887,14 @@ async function removeLog(log: TaskLog): Promise<void> {
  * 派生只发生在子任务变化（勾选/新增/删除）时；
  * 父任务手动设置的状态（待办/进行中）不被覆盖 —— 否则父任务状态永远改不了（bug）。
  */
-function syncParents(list: Task[]): void {
+function syncParents(list: Task[], affected?: Set<number>): void {
   for (const t of list) {
     if (t.children.length === 0) continue
-    syncParents(t.children)
+    syncParents(t.children, affected)
+    if (affected) {
+      if (!affected.has(t.id)) continue
+      if (t.parentId != null) affected.add(t.parentId)
+    }
     const done = t.children.filter((c) => c.status === 'done').length
     if (done === t.children.length) {
       t.status = 'done' // 子任务全完成 → 父自动完成
@@ -1147,35 +1163,255 @@ async function addTask(parentId: number | null): Promise<void> {
   titleDraft.value = ''
 }
 
-async function handleDelete(row: Task): Promise<void> {
-  try {
-    await ElMessageBox.confirm(`确定删除「${row.title || '未命名任务'}」及其子任务吗？`, '删除任务', {
-      type: 'warning',
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-    })
-  } catch {
-    return // 取消
-  }
-  try {
-    await httpDelete(`/tasks/${row.id}`) // 后端级联删除全部后代
-  } catch {
-    return // 失败已由 request.ts 弹错，本地视图不动
-  }
-  const before = snapshot()
-  const walk = (list: Task[]): boolean => {
-    const i = list.findIndex((t) => t.id === row.id)
-    if (i !== -1) {
-      list.splice(i, 1)
-      return true
+/* ── 删除结果处理（B1）：逐目标任务记录明确结果——只有【确认成功】的任务才会从本地树移除。
+ * 明确失败：原任务（含子树/草稿/选中/跟进关联）原位保留，可重试；
+ * 结果未知（超时/断网/404 等）：先经受保护的服务端重读核实，绝不假定成功或失败；
+ * 尚未执行（会话失效中断）：保留任务并停止后续无效请求。 ── */
+
+/** 删除结果：原范围缺失并不等于已删除，可能已迁移 */
+type DeleteOutcome = 'success' | 'failed' | 'unknown' | 'skipped' | 'moved'
+
+/** 从错误对象取业务/HTTP 状态码；无数字 code（纯网络错误等）→ -1 */
+function apiErrorCode(e: unknown): number {
+  const c = (e as { code?: unknown } | null | undefined)?.code
+  return typeof c === 'number' ? c : -1
+}
+
+/**
+ * 删除请求错误分类（结合后端语义，绝不统一视为成功）：
+ * - 无响应（超时/断网/中断，code=-1）→ 结果未知，必须核实；
+ * - 404（任务不存在/他端已删/权限不足）→ 结果未知，交服务端重读核实，不直接当成功；
+ * - 401 会话失效 → 明确失败（请求未被执行，任务保留），调用方停止后续请求；
+ * - 其余业务/HTTP 错误（400/403/500…）→ 明确失败，任务保留。
+ */
+function classifyDeleteError(e: unknown): DeleteOutcome {
+  const code = apiErrorCode(e)
+  if (code === -1 || code === 404) return 'unknown'
+  return 'failed'
+}
+
+/** 父子同时选中 → 只保留最外层目标（后端级联删除全部后代；避免子任务重复 DELETE 打 404） */
+function dedupeDeleteTargets(rows: Task[]): Task[] {
+  const picked = new Set(rows.map((r) => r.id))
+  const hasSelectedAncestor = (r: Task): boolean => {
+    let pid = r.parentId
+    while (pid != null) {
+      if (picked.has(pid)) return true
+      pid = findTask(pid)?.parentId ?? null
     }
-    return list.some((t) => walk(t.children))
+    return false
   }
-  if (walk(tasks.value)) {
-    if (selectedId.value === row.id) selectedId.value = null
-    syncParents(tasks.value) // 被删节点的父级派生状态可能变化
-    const saved = await persistDiff(before)
-    if (saved.ok) ElMessage.success('已删除')
+  return rows.filter((r) => !hasSelectedAncestor(r))
+}
+
+/** 收集任务及其全部后代 id（与后端级联删除范围一致：本地清理与墓碑同口径） */
+function collectSubtreeIds(root: Task): number[] {
+  const ids = [root.id]
+  const walk = (list: Task[]): void => {
+    for (const t of list) {
+      ids.push(t.id)
+      walk(t.children)
+    }
+  }
+  walk(root.children)
+  return ids
+}
+
+/** 按 id 从树中移除节点（连同其子树）；找到返回 true */
+function removeById(list: Task[], id: number): boolean {
+  const i = list.findIndex((t) => t.id === id)
+  if (i !== -1) {
+    list.splice(i, 1)
+    return true
+  }
+  return list.some((t) => removeById(t.children, id))
+}
+
+/** 只核实结果未知的目标，不重发 DELETE。任一必要读取失败时保留 unknown。 */
+async function resolveUnknownOutcomes(
+  outcomes: Map<number, DeleteOutcome>,
+  scope: TaskScope,
+): Promise<void> {
+  const missing = new Set<number>()
+  for (const [id, result] of outcomes) if (result === 'unknown') missing.add(id)
+  if (!missing.size) return
+  try {
+    for (const row of await fetchAllTaskRows(scope)) {
+      if (missing.delete(row.id)) outcomes.set(row.id, 'failed')
+    }
+    if (!missing.size) return
+    const other = scope === 'COMPANY' ? 'PERSONAL' : 'COMPANY'
+    for (const row of await fetchAllTaskRows(other)) {
+      if (missing.delete(row.id)) outcomes.set(row.id, 'moved')
+    }
+    for (const id of missing) outcomes.set(id, 'success')
+  } catch {
+    // 未核实的目标保持 unknown，由调用方提示刷新。
+  }
+}
+
+/** 只对实际删除响应写入长期过滤集合，跨范围的两次读取不是原子快照。 */
+async function applyDeleteResults(
+  targets: Task[], outcomes: Map<number, DeleteOutcome>, scope: TaskScope,
+): Promise<boolean> {
+  const confirmed = targets.filter(r => outcomes.get(r.id) === 'success')
+  for (const root of confirmed) {
+    for (const id of collectSubtreeIds(root)) sessionDeletedIds.add(id)
+  }
+  await resolveUnknownOutcomes(outcomes, scope)
+  if (disposed || taskScope.value !== scope) return false
+
+  // 切走又切回时以当前树为准，不能操作旧对象，也不能因版本变化漏掉已完成的删除。
+  const roots = targets.filter(r => outcomes.get(r.id) === 'success')
+  let saveFailed = false
+  if (roots.length) {
+    confirmedSaveVersion++
+    const before = snapshot()
+    const parents = new Set<number>()
+    const current = roots.map(r => findTask(r.id) ?? r)
+    for (const r of current) if (r.parentId != null) parents.add(r.parentId)
+    removeDeletedTasks(current)
+    if (parents.size) {
+      syncParents(tasks.value, parents)
+      saveFailed = !(await persistDiff(before, { warnUnsaved: false })).ok
+    }
+  }
+  if (!disposed && taskScope.value === scope && targets.some(r => outcomes.get(r.id) === 'moved')) {
+    await loadTasks() // 整树迁移后重读原范围，不把迁移当作删除，不清除草稿
+  }
+  return saveFailed
+}
+
+/**
+ * 把【确认删除成功】的任务（含其全部后代）从本地移除，并同步选中/编辑/展开/
+ * 保存缓存/跟进抽屉/分页——失败与未知任务的 id 不在返回集合中，一律原位保留
+ * （含未保存草稿、失败徽标与勾选状态）。
+ * @returns 被移除的全部任务 id（含后代）
+ */
+function removeDeletedTasks(roots: Task[]): Set<number> {
+  const removedIds = new Set<number>()
+  for (const r of roots) for (const id of collectSubtreeIds(r)) removedIds.add(id)
+
+  // 先记下「仍应保持选中」的行（失败/未执行任务）——el-table 在 data 换新数组实例时会
+  // 整体清空内部勾选（reserveSelection=false 的 setData 行为），必须在渲染落定后重新勾回
+  const selectionEpoch = scopeVersion
+  const keepSelected = selectedRows.value.filter((r) => !removedIds.has(r.id))
+  // el-table 内部勾选先显式取消将移除的行（同步层；后续 EP 清理为兜底）
+  for (const r of [...selectedRows.value]) {
+    if (removedIds.has(r.id)) tableRef.value?.toggleRowSelection(r, false)
+  }
+  selectedRows.value = keepSelected
+
+  for (const r of roots) removeById(tasks.value, r.id)
+
+  if (selectedId.value != null && removedIds.has(selectedId.value)) selectedId.value = null
+  // 正在编辑的任务被删 → 退出编辑并清草稿（编辑态字段不残留）
+  if (editing.value && removedIds.has(editing.value.id)) {
+    editing.value = null
+    titleDraft.value = ''
+    categoryInputMode.value = false
+    categoryDraft.value = ''
+  }
+  for (const id of removedIds) {
+    expandedIds.value.delete(id)
+    rowDepth.delete(id)
+    pendingSaves.delete(id) // 已删任务的保存缓存清理（迟到保存链因无 pending 不再发 PUT）
+    failedSaves.value.delete(id)
+  }
+  // 跟进抽屉属于被删任务 → 关闭并换代（迟到的读取/增删回调全部失效，不得重开/污染）
+  if (logDrawer.value && logTask.value && removedIds.has(logTask.value.id)) {
+    logEpoch += 1
+    logDrawer.value = false
+    logTask.value = null
+    logs.value = []
+    logsLoading.value = false
+    logsError.value = false
+    logForm.value = { logType: 'NOTE', content: '' }
+    logSaving.value = false
+    sessionAdded = []
+    sessionRemoved = new Set()
+  }
+  // 删除当前页最后一条 → 回退到有效页码（纯展示切片；不动搜索与筛选条件）
+  const maxPage = Math.max(1, Math.ceil(visibleTasks.value.length / pageSize.value))
+  if (page.value > maxPage) page.value = maxPage
+  // EP 在渲染微任务里对新 data 数组执行 clearSelection（整表勾选清空并回抛 []）——
+  // 待其落定后把仍保留的选中行重新勾回：删除失败的任务保持选中，可直接再次批量删除
+  void nextTick(() => {
+    if (disposed || scopeVersion !== selectionEpoch) return
+    for (const r of keepSelected) {
+      if (findTask(r.id)) tableRef.value?.toggleRowSelection(r, true)
+    }
+    selectedRows.value = keepSelected.filter((r) => findTask(r.id) != null)
+  })
+  return removedIds
+}
+
+/** 批量删除结果提示：按真实结果分型；部分/全部失败绝不 success；统计口径=删除目标数（非级联子任务数） */
+function announceDeleteOutcome(
+  okCount: number,
+  failCount: number,
+  unknownCount: number,
+  saveFailed: boolean,
+  movedCount: number,
+): void {
+  const saveMsg = '任务已删除，但部分关联任务状态尚未保存，请重试保存。'
+  if (movedCount > 0) {
+    const unknown = unknownCount ? '另有' + unknownCount + '个结果尚未确认，请重新加载核实。' : ''
+    ElMessage.warning('已删除' + okCount + '个任务，' + movedCount + '个任务已迁移到另一范围，'
+      + failCount + '个删除失败或未执行。' + unknown + (saveFailed ? saveMsg : ''))
+    return
+  }
+  if (unknownCount > 0) {
+    ElMessage.warning(`部分任务删除结果暂时无法确认，请重新加载核实。${saveFailed ? saveMsg : ''}`)
+    return
+  }
+  if (failCount > 0) {
+    if (okCount === 0) {
+      ElMessage.error(`删除失败，${failCount}个任务均已保留，请稍后重试。`)
+      return
+    }
+    let msg = `成功删除${okCount}个任务，${failCount}个删除失败，失败任务已保留，可重新尝试。`
+    if (saveFailed) msg += saveMsg
+    ElMessage.warning(msg)
+    return
+  }
+  if (saveFailed) ElMessage.warning(saveMsg)
+  else ElMessage.success(`已成功删除${okCount}个任务。`)
+}
+
+async function handleDelete(row: Task): Promise<void> {
+  if (batchDeleting.value || deletingIds.has(row.id)) return // 与批量互斥 + 同任务防重复请求
+  const epoch = scopeVersion
+  deletingIds.add(row.id) // 确认弹窗期间即锁定，防双击连开两个确认框
+  try {
+    try {
+      await ElMessageBox.confirm(`确定删除「${row.title || '未命名任务'}」及其子任务吗？`, '删除任务', {
+        type: 'warning',
+        confirmButtonText: '删除',
+        cancelButtonText: '取消',
+      })
+    } catch {
+      return // 取消：不发送任何请求
+    }
+    if (disposed || scopeVersion !== epoch) return
+    const scopeAtStart = taskScope.value
+    const outcomes = new Map<number, DeleteOutcome>()
+    try {
+      await httpDelete(`/tasks/${row.id}`) // 后端级联删除全部后代
+      outcomes.set(row.id, 'success')
+    } catch (e) {
+      outcomes.set(row.id, classifyDeleteError(e))
+    }
+    const saveFailed = await applyDeleteResults([row], outcomes, scopeAtStart)
+    if (disposed) return
+    const outcome = outcomes.get(row.id)
+    if (outcome === 'moved') ElMessage.warning('任务已迁移到另一范围，未删除。')
+    else if (outcome === 'unknown') ElMessage.warning('任务删除结果暂时无法确认，请重新加载核实。')
+    else if (outcome !== 'success') return
+    else if (!saveFailed) ElMessage.success('已删除')
+    else ElMessage.warning('任务已删除，但部分关联任务状态尚未保存，请重试保存。')
+  } finally {
+    deletingIds.delete(row.id)
   }
 }
 
@@ -1208,6 +1444,7 @@ function countSubtree(row: Task): number {
 }
 
 async function handleMigrateScope(row: Task): Promise<void> {
+  if (batchDeleting.value) return // 删除进行中：避免与同批任务的范围迁移冲突
   const root = findRoot(row)
   const target: TaskScope = taskScope.value === 'COMPANY' ? 'PERSONAL' : 'COMPANY'
   const count = countSubtree(root)
@@ -1256,8 +1493,14 @@ function clearSelection(): void {
   selectedRows.value = []
 }
 
+/** B1 批量删除进行中：从点击起锁定（含确认弹窗期间），finally 必然释放——防重复点击/重复确认 */
+const batchDeleting = ref(false)
+/** B1 在途删除任务 id（单条与批量共用）：防同一任务重复 DELETE；批量中途的单条删除互斥 */
+const deletingIds = new Set<number>()
+
 /** 批量完成 / 取消完成：与行内勾选完全同一套派生与回写 */
 async function batchSetDone(done: boolean): Promise<void> {
+  if (batchDeleting.value) return // 删除进行中：避免对同批任务并发派生/回写
   const rows = [...selectedRows.value]
   if (!rows.length) return
   const before = snapshot()
@@ -1270,6 +1513,7 @@ async function batchSetDone(done: boolean): Promise<void> {
 
 /** 批量设 / 取消重点（首页「重点任务」卡同源数据） */
 async function batchSetKey(key: 0 | 1): Promise<void> {
+  if (batchDeleting.value) return // 删除进行中：避免对同批任务并发派生/回写
   const rows = [...selectedRows.value]
   if (!rows.length) return
   const before = snapshot()
@@ -1281,59 +1525,71 @@ async function batchSetKey(key: 0 | 1): Promise<void> {
   clearSelection()
 }
 
-/** 批量删除：必须二次确认；父子同时被选中时只删最外层，避免重复 DELETE 打出 404 */
+/**
+ * 批量删除（B1）：必须二次确认；父子同时选中只删最外层；【逐目标记录结果】——
+ * 只移除确认成功的任务及其实际后代，明确失败整棵保留，结果未知先服务端核实；
+ * 只有存在成功目标时才 syncParents + persistDiff（全部失败绝不回写父状态）。
+ */
 async function batchDelete(): Promise<void> {
-  const rows = [...selectedRows.value]
-  const n = rows.length
-  if (!n) return
+  if (batchDeleting.value) return // 防重复点击/重复确认弹窗
+  batchDeleting.value = true // 从点击起锁定（含确认弹窗期间），取消也经 finally 释放
   try {
-    await ElMessageBox.confirm(
-      `确定删除选中的 ${n} 个任务吗？各自的子任务将一并删除，且不可恢复。`,
-      '批量删除任务',
-      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
-    )
-  } catch {
-    return // 取消
-  }
-
-  const picked = new Set(rows.map((r) => r.id))
-  const hasSelectedAncestor = (r: Task): boolean => {
-    let pid = r.parentId
-    while (pid != null) {
-      if (picked.has(pid)) return true
-      pid = findTask(pid)?.parentId ?? null
-    }
-    return false
-  }
-  const targets = rows.filter((r) => !hasSelectedAncestor(r))
-
-  let ok = 0
-  let fail = 0
-  for (const r of targets) {
+    const epoch = scopeVersion
+    const rows = [...selectedRows.value] // 冻结本次删除目标（执行期间选择变化不影响）
+    const n = rows.length
+    if (!n) return
     try {
-      await httpDelete(`/tasks/${r.id}`) // 与单行删除同一接口（后端级联全部后代）
-      ok += 1
+      await ElMessageBox.confirm(
+        `确定删除选中的 ${n} 个任务吗？各自的子任务将一并删除，且不可恢复。`,
+        '批量删除任务',
+        { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+      )
     } catch {
-      fail += 1 // 失败已由 request.ts 弹错
+      return // 取消：不发送任何请求
     }
-  }
 
-  const before = snapshot()
-  const removeById = (list: Task[], id: number): boolean => {
-    const i = list.findIndex((t) => t.id === id)
-    if (i !== -1) {
-      list.splice(i, 1)
-      return true
+    if (disposed || scopeVersion !== epoch) return
+    const scopeAtStart = taskScope.value
+    const targets = dedupeDeleteTargets(rows) // 父子去重：只保留最外层目标
+    const outcomes = new Map<number, DeleteOutcome>()
+    let authExpired = false
+    for (const r of targets) {
+      if (authExpired) {
+        outcomes.set(r.id, 'skipped') // 会话失效：停止后续无效请求（尚未执行 ≠ 已删除）
+        continue
+      }
+      if (deletingIds.has(r.id)) {
+        outcomes.set(r.id, 'unknown') // 同任务另有在途删除（单条）→ 结果交核实
+        continue
+      }
+      deletingIds.add(r.id)
+      try {
+        await httpDelete(`/tasks/${r.id}`) // 与单行删除同一接口（后端级联全部后代）
+        outcomes.set(r.id, 'success')
+      } catch (e) {
+        outcomes.set(r.id, classifyDeleteError(e))
+        if (apiErrorCode(e) === 401) authExpired = true
+      } finally {
+        deletingIds.delete(r.id)
+      }
     }
-    return list.some((t) => removeById(t.children, id))
+
+    const saveFailed = await applyDeleteResults(targets, outcomes, scopeAtStart)
+    if (disposed) return
+    let okCount = 0
+    let failCount = 0
+    let unknownCount = 0
+    let movedCount = 0
+    for (const v of outcomes.values()) {
+      if (v === 'success') okCount++
+      else if (v === 'unknown') unknownCount++
+      else if (v === 'moved') movedCount++
+      else failCount++
+    }
+    announceDeleteOutcome(okCount, failCount, unknownCount, saveFailed, movedCount)
+  } finally {
+    batchDeleting.value = false // 无论成功/失败/异常/取消都释放按钮状态
   }
-  targets.forEach((r) => {
-    if (removeById(tasks.value, r.id) && selectedId.value === r.id) selectedId.value = null
-  })
-  syncParents(tasks.value)
-  await persistDiff(before)
-  clearSelection()
-  ElMessage.success(fail ? `已删除 ${ok} 个任务，${fail} 个失败` : `已删除 ${ok} 个任务`)
 }
 </script>
 
@@ -1797,21 +2053,38 @@ async function batchDelete(): Promise<void> {
       <div v-if="selectedRows.length" class="batch-bar" role="region" aria-label="批量操作">
         <span class="batch-bar__count">已选 <b>{{ selectedRows.length }}</b> 项</span>
         <span class="batch-bar__sep" aria-hidden="true" />
-        <button type="button" class="batch-btn batch-btn--done" @click="batchSetDone(true)">
+        <button
+          type="button"
+          class="batch-btn batch-btn--done"
+          :disabled="batchDeleting"
+          @click="batchSetDone(true)"
+        >
           <el-icon :size="14"><CircleCheck /></el-icon>
           批量完成
         </button>
-        <button type="button" class="batch-btn" @click="batchSetDone(false)">
+        <button
+          type="button"
+          class="batch-btn"
+          :disabled="batchDeleting"
+          @click="batchSetDone(false)"
+        >
           <el-icon :size="14"><RefreshLeft /></el-icon>
           取消完成
         </button>
-        <button type="button" class="batch-btn" @click="batchSetKey(1)">
+        <button type="button" class="batch-btn" :disabled="batchDeleting" @click="batchSetKey(1)">
           <el-icon :size="14"><Star /></el-icon>
           设为重点
         </button>
-        <button type="button" class="batch-btn batch-btn--danger" @click="batchDelete">
+        <button
+          type="button"
+          class="batch-btn batch-btn--danger"
+          :class="{ 'is-busy': batchDeleting }"
+          :disabled="batchDeleting"
+          :aria-busy="batchDeleting"
+          @click="batchDelete"
+        >
           <el-icon :size="14"><Delete /></el-icon>
-          删除
+          {{ batchDeleting ? '删除中…' : '删除' }}
         </button>
         <span class="batch-bar__sep" aria-hidden="true" />
         <button type="button" class="batch-btn batch-btn--ghost" @click="clearSelection">取消选择</button>
@@ -3329,6 +3602,13 @@ async function batchDelete(): Promise<void> {
     border-color 0.18s ease,
     box-shadow 0.18s ease,
     transform 0.15s ease;
+}
+
+/* B1 批量删除进行中：按钮禁用 + loading 文案（pointer-events 同时屏蔽 hover/active 反馈） */
+.batch-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  pointer-events: none;
 }
 
 .batch-btn:hover {
