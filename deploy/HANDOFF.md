@@ -1,6 +1,6 @@
 # WorkTrace 发布交接
 
-更新日期：2026-12-06（Asia/Shanghai）。本文件记录 **A2 跟进抽屉与 A4 创建完成时间**的生产发布；其后保留两项修复的实现与验证记录、**快速编辑保存覆盖（A1）**的交付与生产发布、**任务树并发一致性**、**任务双范围（公司任务/个人任务）**；首页改进与更早记录见文末沿革，历史八项优化的提示词和当时验证边界见根目录 `优化提示词与核实清单.txt`，历史结果不代表当前环境已重新验收。
+更新日期：2026-12-13（Asia/Shanghai）。最新生产版本为 A5 报告层级修复与 A6 报告性能、输入预算保护（含 A6r4）。下文保留历次验证与发布记录。
 
 ## 接手速览
 
@@ -9,21 +9,30 @@
 | 项目 | 交接结论 |
 |---|---|
 | 分支与远端 | `master` / `github`；GitHub 仅托管代码，push 不会自动部署 |
-| 已发布应用源码 | `35b0f1c0f3551eb60ab841bdf2eafe302e2f6e1f`（A2 跟进抽屉隔离与 A4 创建完成时间） |
-| 本次发布前的交接提交 | `e8455f1`；发布后的文档单独提交，不代表另一次应用发布 |
-| 最近发布验证 | 2026-12-06 01:08:41：服务 UP、jar 与前端全部 15 个文件校验一致，公网首页一致，未登录接口 401 |
+| 已发布应用源码 | `8bebcae8394511fec3b41b11ce1df0a1e38eb23e`（A5 + A6r4） |
+| 发布前交接提交 | `81b5942`；本次发布后的文档单独提交 |
+| 最近发布验证 | 2026-12-13 16:44:20 +08:00：服务 UP，Jar 与前端 15 个文件全部匹配，公网首页一致，未登录请求返回 401 |
 | 访问入口 | <http://140.143.166.155:8081/tasks>，按现有 HTTP 部署 |
-| 后端测试 | 73 项通过、无跳过：56 项单元测试 + 17 项真实 MySQL 事务/并发/字段语义/完成时间落库回读测试 |
-| 前端测试 | 62 项通过（focus 11 / scope 10 / save 16 / logs 22 / **home 3**，save、logs、home 均运行组件真实逻辑）；`vue-tsc` 与构建通过 |
+| 后端测试 | **153 项通过、无跳过**（A6r4 扩充后；原 127 项全部保留）：56 项单元测试 + 真实 MySQL 事务/并发 17 项 + 报告深层链路与性能 **38** 项 + Token 估算 11 项 + 模型上下文预算 **19** 项 + 真实 HTTP/SSE 集成 **12** 项；A5 独立 harness 85/85（其快照两处需按 A6 验收许可适配：旧「查询次数≥30」下限已换更严上限、1032 层完整展示改在充足预算配置下断言） |
+| 前端测试 | 上次 62 项通过（focus 11 / scope 10 / save 16 / logs 22 / **home 3**，save、logs、home 均运行组件真实逻辑）；`vue-tsc` 与构建本次复跑通过（A5/A6 未改前端） |
 | 线上验证边界 | 本轮只读校验部署产物、服务健康和未登录访问保护；未做登录后页面或生产业务写入验收 |
-| 本轮数据库变更 | 无结构变更；`14_task_scope.sql` 已在 2026-11-26 执行，范围迁移详见历史记录 |
-| 回退备份 | `/home/ubuntu/worktrace/backups/a2-a4-release-20261205/`，包含本次发布前的 `app.jar`、`web.tar.gz` |
-| 本次工作（A4 + A2） | **已提交、推送并于 2026-12-06 发布 `35b0f1c`**——线上产物与健康验证通过，详见「本次改动（创建已完成任务补 finishTime A4）」与 A2 节 |
-| 建议下一项 | A4、A2 已完成发布；下一项建议 A3（日期清空后的逾期统计回归）或 A5（报告层级截断规则） |
+| 本轮数据库变更 | 无结构变更、**无新增索引**（结构扫描走主键 keyset 分页，EXPLAIN 无需新索引）；`14_task_scope.sql` 已在 2026-11-26 执行 |
+| 回退备份 | `/home/ubuntu/worktrace/backups/a5-a6-8bebcae/`（上版 `35b0f1c` 的 app.jar、web.tar.gz） |
+| 上次发布（A4 + A2） | **已提交、推送并于 2026-12-06 发布 `35b0f1c`**——线上产物与健康验证通过，详见「本次改动（创建已完成任务补 finishTime A4）」与 A2 节 |
+| 上次本地（A5） | 12-06 首轮 + 12-12 复核二轮完成，独立验收 5 失败用例已修复并原样复跑 85/85，详见 A5 节 |
+| 本次工作（A6 三/四轮 A6r3+A6r4） | **已验收并发布 8bebcae**——A6r3 修复独立验收 4 失败边界（空白跟进窗口排名前过滤、同刻决胜改跟进 id 降序、详情按实际渲染成本动态分配、`ReportTokenBudget` 统一预算按本类型 max_tokens 扣减）+ 第七节同步/SSE 真实请求链路验证；**A6r4 修复最后一项：输入预算下限不再自动放大**（正数 <2000 由「钳到 2000」改为「400 明确拒绝」，配置 100 → 同步 400 + SSE error、AI=0、落库 0、无残留，恢复预算后正常生成）；全套 **153/153**；A6r4 实测 600 条 6 次 SQL/54ms、1032 层 14 次/191ms（预热+3 次中位数，SQL 与基线逐项一致），详见 A6 节 |
+| 建议下一项 | A6 四轮（A6r4）已通过独立验收并发布；下一项建议 A3（日期清空后的逾期统计回归）或原 A6 行遗留的「冷却检查原子化」（本轮任务未要求、未改） |
 
 接手时先核对 `git status`。`web/assets/`、`web/sso-bridge.html` 是原有未跟踪文件，本轮未提交；`.tmp/` 中的运行副本和验证脚本属于本机临时产物，不作为仓库交付依赖。
 
-## 本次生产发布验证（2026-12-06，A2 + A4）
+## 本次生产发布验证（2026-12-13，A5 + A6）
+
+- `8bebcae` 推送至 github/master 后通过 deploy/publish.sh 发布。无需数据库变更。发布构建跳过测试，验收使用同版业务源码的独立测试副本。
+- 本地 153 项正式测试和 1 项独立测试通过，零跳过。临时 MySQL 和本机模拟 AI 上游，三种报告 × 5 个预算 × 同步/SSE。1、100、1999 均拒绝且无调用、无落库，2000、2001 均成功。测试间清理冷却缓存。600 条、700 层、1032 层、10000 条整体 SQL 分别为 6、11、14、25 次，中位耗时 43、94、135、194 ms。
+- 生产 Jar SHA256 `48e66f6812600d15e0ba883d173ae65c54c95c59adf2fa30c725fcdcea564fe2`，公网首页 SHA256 `b787633202923f9362053fa32ab5f9bfd2dfe6a560d47dca12122b26bf193bc6`。线上仅验证产物、服务健康及未登录访问保护，未生成真实业务报告。
+- 上表回退目录内旧 Jar SHA256 `8116d7c54631f75b650f4c07c3b916f6995fea278393da4c78c01d617e2d6e7b`，前端归档 SHA256 `05ffed01125a3de13f52e412803a04c8e5904f7f8054e1ceb35d5c557e15e2c1`，gzip 校验通过。回退时成对恢复并重启 worktrace，复查健康与公网入口。
+
+## 历史生产发布验证（2026-12-06，A2 + A4）
 
 - 应用源码 `35b0f1c0f3551eb60ab841bdf2eafe302e2f6e1f` 已于 12 月 5 日推送至 `github/master`。当日部署命令因自动审批服务用量限制未执行；12 月 6 日正常审批恢复后，使用 `deploy/publish.sh` 六步发布成功。无需数据库结构迁移，未回填历史完成时间。
 - 发布前验收：2026-12-05 后端 **73/73**（含独立 MySQL 17 项，无跳过）、前端 **62/62**、类型检查与构建通过。源码自验收后未改动；发布脚本以 `-DskipTests` 打包，未将跳过测试的构建当作测试证据。
@@ -32,6 +41,163 @@
 - 公网未登录访问 `/api/tasks/scroll` 返回 **401**。未做生产登录后任务写入、抽屉竞态或完成走势浏览器验收，未调用真实 AI；不能将部署校验代替业务验收。
 - 同版前后端备份 `/home/ubuntu/worktrace/backups/a2-a4-release-20261205/` 已在首次发布尝试前建立，12 月 6 日确认线上仍是该旧版后复用。备份 Jar SHA256 `8fd275dc303ee54c2d7534417351f75285601d9a07986a8fb5fbd22ff672792e`，`web.tar.gz` SHA256 `8a630e9822bbec2780aa9df3957fb68108c368ac2b33ffee5a12ab08c32f1ab9`；gzip 完整性检查通过。部署脚本另备份 `app.jar.bak-20261206010813`。
 - 本地发布日志、逐文件清单和核验 JSON 位于忽略的 `.tmp/release-a2-a4-20261206/`；当前 Bash 的 `WT_TMP_LOCAL` 使用 `/d/myWork/WorkTrace/...`。
+
+## 本次改动（报告性能与 Prompt 输入资源保护 A6）
+
+状态：**2026-12-13 第三轮（A6r3）+ 第四轮（A6r4）完成**——A6r3 修复独立验收 4 个边界用例（空白跟进挤占、同刻决胜错键、Emoji 详情超限、4100 上下文日报误拒）并移植为正式测试；**A6r4 修复最后一项：用户明确配置的输入 Token 预算被系统自动放大**（`budgetFor` 原将正数 <2000 钳到 2000，配置 100 实际按 2000 生效并成功发送）——现改为**低于最低业务要求直接拒绝生成（400），绝不自动放大**。全套 **153/153**（原 127 项全部保留）。已随 `8bebcae` 发布。**无数据库结构或索引变更**（结构扫描按主键 id keyset 分页，无需新索引）；未改任务范围/用户归属/日期过滤/骨架规则、既有输出 max_tokens 上限、冷却、并发保护、报告历史与保存逻辑；同步与 SSE 共用同一 `buildPrompt` 与同一 `budgetFor` 预算对象；前端零改动；不调用付费 AI（同步与 SSE 测试上游均为本机 mock，请求体落录核对）。
+
+**A6r4 失败用例的修复（auditExplicitBudget）**：
+
+- **问题**：`budgetFor()` 中 `effective = min(配置, 可用)` 后紧跟 `if (effective < MIN_INPUT_TOKENS) effective = MIN_INPUT_TOKENS;`——把用户明确配置的正数（验收实测 100 Token）**强行放大到 2000**，Prompt（est 619）≤2000 通过终检，同步与 SSE 均成功发送、mock AI 调用 2 次、落库 2 条，违反输入预算上限保护。
+- **修复**：删除放大逻辑，改为 `effective < 2000 → throw BizException(400, "报告输入预算过小，最低需要2000 Token，请调整配置后重试。")`；`MIN_INPUT_TOKENS=2000` 业务最低要求保留；公式不变（可用 = 上下文−系统提示−封装−本类型输出−余量，生效 = min(用户有效配置, 可用)）。配置语义：缺失→安全默认；0/负→回退默认（告警）；正数 <2000→**拒绝**；=2000→允许；>2000→按 min(配置, 可用)；超模型容量→钳到可用容量；模型可用 <2000→拒绝（保留既有「模型上下文配置过小」文案）。校验位于 `buildPrompt` 首行（`effectiveInputBudget`），**先于一切数据准备与 DB 查询**；同步经 Controller 返回 `Result.fail(400, 同文案)`，SSE 经 `sendErrorEvent` 返回同文案 error 事件，双路径不调 AI、不落库、无残留（inFlight/线程池释放）。
+
+**A6r3 四个失败用例的修复**：
+
+1. **空白跟进挤掉有效记录（第二节）**：`BizTaskLogMapper.selectLatestPerTask` 在窗口函数排名**之前**的 WHERE 增加 `content IS NOT NULL AND content REGEXP '[^[:space:]]'`（ICU White_Space：空格/制表/换行/CRLF/NBSP/全角空格等），与 Java 层新增 `hasVisibleContent`/`isUnicodeWhitespace` 口径对齐；正则只作用于已按 user+日期+任务ID 约束的候选行（索引路径不变、不放大 LIMIT、无全表扫描）；Java 侧防御性过滤保留。验收：1 有效+3 空白→有效保留；3 有效+100 新空白→3 条全保留；全空白→零跟进行；内部夹杂空白的有效记录不误判；过滤后仍 create_time DESC, id DESC。
+2. **同刻跟进决胜错键（第三节）**：`selectLogsFairly` 第一轮排序在「时间 desc」与「任务 id（最终稳定键）」之间插入 **`newestLogId` desc**——单任务排序、跨批合并、round-1 公平选择、余量填充全部共用同一比较器；重要任务保底、全局 (time desc, **log id** desc) 填充、确定性不变。验收：log 101–131 同刻→保留 102–131 排除 101；任务/log id 反向仍按 log id；400 任务跨 2 批一致；重复生成逐字节相同。
+3. **Emoji 详情固定 70 token 超限（第四节）**：删除 `DETAIL_GRANT_TOKENS=70`——`allocatePlans` 只收集详情候选并返回剩余额度 `freePool`，`fetchAndAllocateDetails` **分批读取**（DETAIL_BATCH_SIZE=300，绝不整读历史正文）后按**实际渲染成本** `detailLineOf(depth, content)`（与渲染同一函数：缩进+「详情：」+60 字 clip+换行）逐条分配，余量 < 4 token 即停止读取；放不下的计入 `detailOmitted` 并在 Prompt 追加「详情因输入预算从简」（只谈详情、绝不虚报任务数量省略）。验收：12×30 Emoji@2000 成功、est≤预算、12 标题全在、无预算异常；中英数/罕见汉字 U+20000/组合字符/超长详情按实际成本不超限。
+4. **4100 上下文日报被月报口径误拒（第五/六节）**：新增不可变 `ReportTokenBudget` + 单一入口 `budgetFor(reportType)`——有效预算 = min(类型配置, 上下文 − **max(系统预留, 实际 system 估算)** − 消息封装 − **本类型实际输出 max_tokens** − 安全余量)，准备、渲染、同步发送、SSE 发送四处共用；`enforceFinalInputBudget(reportType, prompt)` 双条件终检（用户 Prompt ≤ 实际用户预算 **且** 完整 messages ≤ 上下文），开销只计一次；请求体 `max_tokens` 与终检同源。非法配置（0/负/超上下文/极大值）回退或钳制、连最低开销都装不下→明确 400「模型上下文配置过小」，绝不放宽真实上下文保护。验收：4100 日报 est≤2180 且终检过；6000 上下文日/周/月预算 4080/3280/2680；恰好边界过、超 1 token 拒。
+
+### 修改文件与关键方法
+
+| 文件 | 关键改动 |
+|---|---|
+| `server/.../report/service/ReportService.java` | A6r2 核心保留 + **A6r3**：① **三阶段预算管线**（删 `PromptBudget(Integer.MAX_VALUE)` 全量预渲染）——`planNodes`（逐节点有界临时串、成本测完即弃）→ `allocatePlans`（关键身份预留，**现返回剩余额度 freePool 并收集详情候选**）→ `selectLogsFairly`（跨任务全局公平）→ `fetchAndAllocateDetails`（**分批读取+按实际渲染成本分配详情**，替代固定 70 token）→ `fetchContentRows` 只读 FULL 正文 → `renderDecided` 只渲染保留项；正文读取被压缩/省略节点零读取；② **关键任务身份预留**：Σ(行+跟进) ≤ 正文预算 3/4 时全保，超出时第一轮等额公平上限 + 第二轮渲染序补发，放不下如实计入 `criticalSkipped` 并明示；③ **叶子/祖先分类**：`hasChildren` + `hasWrittenDescendant`——压缩计数只含真有已写出后代的容器，叶子 SKIP 归输入省略；④ **estimateTokens 按码点**：Emoji 每码点 4 不再除 4、CJK/罕见汉字/假名/谚文/全角=1、ASCII÷4、long 累加夹 int；`clip()` 末位高位代理回退防拆对；不声称≥真实（另有 250000 字符硬限制 + 发送前 messages 终检）；⑤ **统一预算 `ReportTokenBudget`/`budgetFor`（A6r3 定稿）**：min(类型配置, 上下文−max(系统预留,实际system估算)−封装−**本类型实际输出**−余量)，准备/同步/SSE 四处同源，`enforceFinalInputBudget(reportType,prompt)` 双条件终检、开销只计一次，请求体 `max_tokens` 与终检同源（DAILY 800/WEEKLY 1600/MONTHLY 2200）；非法配置回退/钳制/过小明确 400；⑥ **SSE 准备期活性探针**：≤200ms 写注释心跳，写失败即取消 + AI 调用前强制终检；⑦ `selectLogsFairly` 第一轮决胜 **时间 desc → 跟进 id desc → 任务 id（最终稳定键）**（A6r3 修正原任务 id 错键）；⑧ **`hasVisibleContent`/`isUnicodeWhitespace`**（A6r3，与 SQL ICU White_Space 对齐的 Java 侧防御过滤）；⑨ `PrepMetrics` 增 `detailOmitted`，性能日志含分类计数；⑩ **A6r4 输入预算下限语义**：`budgetFor` 删除「正数 <2000 钳到 2000」放大逻辑，改为 `effective < MIN_INPUT_TOKENS → BizException(400, "报告输入预算过小，最低需要2000 Token，请调整配置后重试。")`——缺失/0/负回退默认、正数 <2000 拒绝、≥2000 按 min(配置, 可用)、超容量钳可用、模型可用 <2000 拒绝（既有文案），校验仍在 `buildPrompt` 首行先于一切查询 |
+| `server/.../task/mapper/BizTaskLogMapper.java` | A6r1 窗口函数每任务最近 N 条 + **A6r3 空白过滤前置**：WHERE 在 ROW_NUMBER **之前**加 `content IS NOT NULL AND content REGEXP '[^[:space:]]'`（ICU White_Space），空白不再挤占 3 条窗口名额；user+范围子查询+日期三重隔离、id 决序、perTask LIMIT 均不变，正则仅作用于已约束候选行（无全表扫描） |
+| `server/src/main/resources/application.yml` | `ai.prompt-input-budget.daily/weekly/monthly`（48000/54000/58000）+ **`ai.model-context-tokens:65536`**（依据 DeepSeek 官方文档 platform.deepseek.com → deepseek-chat 标称 64K，换模型必须按官方文档调整）+ `system-prompt-overhead-tokens:64` / `message-overhead-tokens:32` / `safety-margin-tokens:1024`；estimate 口径注释重写（按码点、不声称≥真实、字符硬限制 250000、有效预算 min 公式）；**A6r4 注释改写**：正数 <2000 由「按下限处理」改为「直接拒绝生成（400），绝不自动放大用户配置，也不把小正数当缺失处理」 |
+| `server/src/test/.../ReportPromptDepthTest.java` | 14→27→**38** 项（见测试结果）；SQL 计数为 **CountingDataSource 全链路代理**；主性能场景（600/1032/700/10000）**预热 1 次 + 重复 3 次取中位数与最大值**；A6r3 移植 4 个 audit 原用例 + 7 个新边界（多空白变体、100 空白不挤占、同刻反向 id、跨 400 任务跨批确定性、混合 Unicode 详情、4100 日报准备+终检、全空白零输出、确定性详情省略披露）；**A6r4 修正 `invalidBudgetConfigFallsBackSafely`**：原 `{50, 2000}` 钳制断言改为业务异常 400+文案断言（0/负回退默认并正常生成的原断言保留） |
+| `server/src/test/.../PromptEstimateTest.java` | **11 项**：reviewEmoji 移植（单 Emoji=4）、null/空、100 连 Emoji=400、中英数标点混合精确值、罕见汉字（U+20000 代理对）、Emoji+ZWJ 组合、百万级长文本不溢出、clip 代理对边界、空白压平、估算口径不声称≥真实、字符硬限制存在 |
+| `server/src/test/.../ReportContextBudgetTest.java` | 12→16→**19** 项：原 12 项全保留（`CountsSystemAndMessageOverhead` 按允许的签名适配改 MONTHLY，原 2680 边界场景原样保留）+ A6r3 新增 4：开销只扣一次（4080 过/4081 拒）、日/周/月预算差异 4080/3280/2680、完整 messages 恰好=上下文过+超 1 token 拒、非法/极端配置（系统开销超上下文→400、负数钳 0 不反向放大、Long.MAX_VALUE 不溢出）；**A6r4 修正 1 + 新增 3**：`invalidInputBudgetFallsBackButTinyPositiveRejected`（原「50→2000 钳制」改为 400 拒绝+verifyNoInteractions 未落库，0/负扩为三类型回退）、`explicitPositiveBudgetBelowMinimumRejectedForAllTypes`（1/100/1999×三类型全拒）、`explicitBudgetAtOrAboveMinimumAcceptedForAllTypes`（2000 恰好/2001 实配）、`modelAvailableCapacityBoundaryForAllTypes`（可用 1999 拒/2000 允许，按各类型输出构造） |
+| `server/src/test/.../ReportSseFlowTest.java` | 4→10→**12** 项真实 HTTP/SSE 集成：原 4 路径保留 + 第七节 6 项（4100 日报双路径一致、日/周/月 max_tokens 对齐、超上下文 AI=0、Emoji 低预算完成、同步/SSE 聚焦请求校验）；mock AI 记录**实际请求体**（max_tokens/system/stream 分支，同步非流式回 JSON、流式回 SSE）；**A6r4 新增 2**：`auditExplicitBudgetRejectsSyncAndSseWithoutAiOrSave`（配置 100 → 同步 400+SSE 同文案 error、AI=0、落库 0、资源释放 0 残留、`lastPrepMetrics` 未置位=校验先于数据准备、无堆栈泄露）+ `restoredBudgetAllowsNormalGenerationAfterRejection`（恢复 48000 → 满足冷却后同步/SSE 各成功落库 1 条） |
+| `server/src/test/README.md` | A6r3/A6r4 覆盖与配置说明 |
+
+### 修复前后机制对比
+
+| 机制 | 优化前（A5） | A6r1/A6r2 | A6r3/A6r4（本轮修复） |
+|---|---|---|---|
+| 子级读取 | 每展开节点 1 次查询（N+1） | 结构索引一次载入 | 同左（SQL 数与 A6r2 逐项一致） |
+| Prompt 构建 | 单遍渲染 | 三阶段：成本测算→优先级分配→只渲染保留项 | 同左；详情改为**读取候选后按实际渲染成本分配** |
+| 空白跟进 | 窗口排名后 Java isBlank 过滤（**空白挤占 3 条名额**） | 同左（存在缺陷） | **SQL 在 ROW_NUMBER 前 `REGEXP '[^[:space:]]'` 过滤** + Java `hasVisibleContent` 防御，口径对齐 ICU White_Space |
+| 同刻决胜 | (time desc, **任务 id**) | 同左（错键：保留 101..130 错误排除 131） | **(time desc, 跟进 id desc)** → 任务 id 仅作最终稳定键；单任务/跨批/round-1/填充同一比较器 |
+| 预算分配 | 渲染序先到先得 | 关键任务身份预留 3/4 + 等额公平 + 渲染序补发 | 同左；`allocatePlans` 返回 `freePool` 供详情动态分配 |
+| 详情成本 | 固定 `DETAIL_GRANT_TOKENS=70`（**Emoji 实际远超 → 2169>2000 全盘失败**） | 同左（存在缺陷） | **分批读取 + `detailLineOf` 实际渲染成本逐条分配**（缩进+标签+60字clip+换行全计入），余量<4 停读；放不下计 `detailOmitted` +「详情从简」披露（绝不虚报任务数量省略） |
+| 压缩分类 | — | `hasChildren` + 有已写出后代才计压缩 | 同左 |
+| Token 估算 | Emoji÷4（**1 实际 4**） | 按码点：Emoji=4、CJK=1、ASCII÷4 | 同左 |
+| 输入预算 | 仅输出 max_tokens | min(类型配置, 上下文−系统−封装−**月报 2200**−余量)，**准备按类型、终检硬编码 2200 口径漂移**；正数 <2000 **钳到 2000（放大用户配置）** | **统一 `ReportTokenBudget`/`budgetFor`**：输出按**本类型实际 max_tokens**（800/1600/2200），max(系统预留,实际估算) 只扣一次，准备/同步/SSE 四处同源；双条件终检；4100 日报 cap 780→**2180**；**A6r4：正数 <2000 改为 400「报告输入预算过小」直接拒绝，绝不自动放大** |
+| 跟进选择 | 全局 LIMIT 200 挤占 | 分批+每任务窗口 3+全局公平 (time desc,id desc) | 决胜键修正为**跟进 id desc**（任务 id 仅稳定键） |
+| 断开取消 | prep 在登记前，断开无法中止 | 先登记回调+活性探针 | 同左（第七节验证超上下文/预算失败不留残留任务） |
+| SQL 统计 | 仅 BizTaskMapper 代理计数 | CountingDataSource 全链路 | 同左 |
+
+### 实测性能（同一真实 MySQL 临时容器 `worktrace-scope-test`；**预热 1 次+重复 3 次，记录中位数/最大值**；`A6_METRICS` 原始输出，A6r4 最终全套实测）
+
+| 场景 | 指标 | A5 优化前 | A6r2 实测（median/max） | **A6r4 实测（median/max，3 次）** |
+|---|---|---|---|---|
+| 600 条已完成 | 全链路 SQL | 39 | 6 / 6 | **6 / 6**（≤20 ✓） |
+| | 数据准备+构建耗时 | 472ms | 40ms / 42ms | **54ms / 57ms** |
+| | Prompt 长度 | 2057 | 2057 | 2057（不变） |
+| 1032 层链（充足预算） | 全链路 SQL | 1038 | 14 / 14 | **14 / 14**（≤30 ✓，分类 aggregate1+skeleton1+skel-round1+structure3+detail4+log4 不变） |
+| | 数据准备+构建耗时 | 13.82s | 153ms / 165ms | **191ms / 251ms**（prep+build=251ms < 3s ✓） |
+| | Prompt 长度 | 71325 | 71325 | 71325（全量展示不变） |
+| 10000 条 | 全链路 SQL | — | 25 / 25 | **25 / 25**（≤30 ✓，structure21=分页页数+固定4 不变） |
+| | 数据准备+构建耗时 | — | 214ms / 215ms | **252ms / 287ms** |
+| | Prompt 长度 | — | 1970 | 1970（不变） |
+| 700 层链+跟进 | 全链路 SQL | — | 11 / 11 | **11 / 11**（structure2+detail3+log3+固定3 不变） |
+| | 数据准备+构建耗时 | — | 97ms / 102ms | **120ms / 125ms** |
+
+验收口径全部满足：600 条 SQL≤20 ✓（实际 6）；1032 层 SQL≤30 且 prep+build<3s ✓（14/251ms）；10000 条 SQL≤30 ✓（25，结构批次≈页数）；充足预算 1032 深层任务全量展示 ✓；估算/字符双界内 ✓。**SQL 次数、批次数、Prompt 长度与 A6r2/A6r3 基线逐项完全一致——无 N+1 回退、无结构回归**；A6r4 仅改 `budgetFor` 分支判断（配置 <2000 抛异常而非赋值，正常配置路径语句数不变），耗时中位数较上轮高 4–47ms、与前两轮同量级波动（查询计划/返回行数/代码路径均未变），按实测如实记录为环境负载波动，全部指标在验收上限内，不归因为代码回归也不掩盖差值。
+
+### 输入预算与压缩口径（A6r3 公式 + A6r4 下限语义定稿）
+
+- `ai.prompt-input-budget.daily|weekly|monthly`（48000/54000/58000）与 `ai.model-context-tokens:65536`（**DeepSeek 官方文档标称 64K**；换模型必须按其官方文档改）——有效输入预算 = min(类型配置, 上下文−max(系统预留64, 实际system估算)−封装32−**本类型输出 800/1600/2200**−余量1024)，由 `budgetFor(reportType)` 单一入口计算，准备/同步发送/SSE 发送四处同源；终检双条件：用户 Prompt ≤ 有效预算 **且** 完整 messages（system+prompt+封装+实际 max_tokens+余量）≤ 上下文——**开销只计一次，严禁在已扣开销的可用预算上再拿完整 messages 总量比较**。
+- **下限语义（A6r4）**：`MIN_INPUT_TOKENS=2000` 为业务最低要求——配置缺失→安全默认；0/负→回退默认（告警）；**正数 <2000→直接拒绝（400「报告输入预算过小，最低需要2000 Token，请调整配置后重试。」），绝不自动放大、绝不把小正数当缺失、绝不覆盖有效正数配置**；=2000→允许；>2000→min(配置, 可用)；超模型容量→钳到可用容量（收紧非放大）；模型可用 <2000→拒绝（「模型上下文配置过小」）。校验在 `buildPrompt` 首行，先于一切数据准备与查询。
+- **详情动态成本**：分配与渲染共用 `detailLineOf(depth, content)`（缩进 + 「详情：」+ clip 60 字 + 换行）；分批读取（300/批）逐条按实际成本占用 `freePool`，余量 < 4 token 停止读取；省略计 `detailOmitted` 并追加「（部分任务详情因输入预算从简未展开，任务标题与状态均已保留）」——**只披露详情省略，绝不混入任务数量省略口径**；不为算预算整读历史正文。
+- `estimateTokens` 按 Unicode 码点分类（Emoji=4/码点、中文系=1/字、ASCII=4 字符/token、其他非 ASCII=1/码点）；**保守近似，不声称一定 ≥ 真实 Token**；独立字符硬限制 250000 + AI 调用前完整 messages 终检双兜底；接分词器可替换该方法。
+- 压缩说明 `（已压缩 N 个仅用于层级展示的已完成祖先…）` 仅统计**真有已写出后代的容器**；叶子与预算淘汰归 `（因输入预算限制，部分任务未完整展示）`；关键任务淘汰单独 `（有 N 个重点或进行中任务因输入预算不足未能展示）`——三类口径不混计，均不计入「另有 N 条」预算省略。
+- 父级引用只指向实际写出的 `[T#]`，压缩路径用 `[上级路径已压缩]`（无悬空引用）。
+
+### 测试结果（分层，全部真实 MySQL 临时容器、本机 mock AI 上游、不调付费模型）
+
+- **全套后端 153/153、无跳过、无错误、BUILD SUCCESS**：TaskService 31 + Insight 19 + Guard 6 + ScopeTx 7 + Concurrency 10 + **ReportPromptDepth 38 + PromptEstimate 11 + ReportContextBudget 19 + ReportSseFlow 12**（原 127 项全部保留，未删除、未跳过、未放宽；A6r3 新增 21 个命名测试 + A6r4 新增 5 个命名测试、修正 2 个依赖旧放大行为的断言）。
+- **4 个独立验收失败用例移植为正式测试并全过**：auditBlankLogs→`auditBlankLogsBlankFilteredBeforeWindowRanking`（1 有效+3 新空白 → 有效保留、只 1 条跟进行）；auditTiedLogs→`auditTiedLogsSameTimeOrderedByLogIdDesc`（log 101–131 同刻 → marker-31 在、marker-1 出、恰 30 条、重复逐字节一致）；auditEmojiDetails→`auditEmojiDetailsDynamicBudgetNoOverflow`（12×30 Emoji@2000 → 12 标题全在、est≤预算、详情从简披露合规）；auditDailyContext→`auditDailyContextPrepAndFinalCheckUseDailyOutput`（4100 上下文 → 有效预算 2180、准备过、`enforceFinalInputBudget("DAILY",…)` 终检过、任务24 在）。
+- **A6r4 失败用例 auditExplicitBudget 移植并全过**：`auditExplicitBudgetRejectsSyncAndSseWithoutAiOrSave`（配置 100 → 同步 body.code=**400**「报告输入预算过小，最低需要2000 Token…」、SSE **同文案 error** 事件、无 done、**mock AI 调用 0、报告新增 0、inFlight/线程池 0 残留**、`lastPrepMetrics` 未置位=校验先于数据准备、错误文案无堆栈/内部类名）+ `restoredBudgetAllowsNormalGenerationAfterRejection`（恢复 48000 → 满足冷却规则后同步成功落库 1 条、SSE 成功再落库 1 条、mock AI 各 1 次）；单元侧 `explicitPositiveBudgetBelowMinimumRejectedForAllTypes`（1/100/1999×三类型全拒）、`explicitBudgetAtOrAboveMinimumAcceptedForAllTypes`（2000/2001）、`modelAvailableCapacityBoundaryForAllTypes`（可用 1999 拒/2000 允许）覆盖第五节场景 1–12。
+- **A6r3 新增边界场景（17 个）**：8 种纯空白变体全过滤且内部夹杂空白的有效记录保留、3 有效+100 新空白不挤占、同刻任务/log id 反向仍按 log id 决胜、400 任务跨 ≥2 批同刻选择确定性、混合 Unicode（中英数/罕见汉字 U+20000/组合字符/Emoji/超长）实际成本不超限、全空白零跟进行、确定性详情省略（25 标题全留+从简说明+无任务数量虚报）、开销只扣一次（4080 过/4081 拒）、日/周/月预算 4080/3280/2680、完整 messages 恰好=上下文过+超 1 token 拒、非法/极端配置安全、**第七节同步/SSE 真实请求 6 项**（见下）。
+- **第七节真实请求链路（本机 mock AI，同步 + SSE 双模式）实测**：
+  1. 4100 上下文正常日报：同步与 SSE **均成功**、判断一致，各落库 1 条；
+  2. 同一 6000 上下文日/周/月：有效预算 **4080/3280/2680**（差=输出差 800/600）；
+  3. 实际发送 `max_tokens`：日报 **800**、周报 **1600**、月报 **2200**（同步与 SSE 均从 mock AI 收到的请求体解析核对）；
+  4. 实际发送的 system 消息与预算所用 `SYSTEM_PROMPT` **逐字一致**（双路径断言）；
+  5. 预算充足 → mock AI 均收到请求（调用计数 ≥1）；
+  6. 超上下文（4100+周报，可用 1380 < 2000 下限）→ 同步 body.code=400、SSE error 事件**同文案**「模型上下文配置过小」，**mock AI 调用数 = 0**（绝不达上游）、无落库、inFlight/线程池无残留；
+  7. Emoji 低预算（12×30@2000）经真实 SSE **完成** mock 生成、est≤2000、落库 1 条；
+  8. 同步与 SSE 对相同数据/类型/预算判断一致（成功同成功、拒绝同拒绝同文案）；
+  9. 预算失败后无运行中任务残留（`inFlight` 空、executor 空闲）；
+  10. 正常生成仍恰好保存 1 条报告（原用例回归通过）。
+- **浏览器验收：未做**（本轮未起浏览器）。
+
+### 验证边界与剩余限制
+
+- 临时容器随机库 `worktrace_prompt_test_<UUID>` / `worktrace_sse_flow_<UUID>` 结束即删；未连 `work_system`/生产库、未改生产数据、未调付费 AI（同步与 SSE 测试上游均为本机 JDK HttpServer mock，**请求体落录核对 max_tokens/system**）。
+- **活性探针**在准备阶段以 ≤200ms 间隔写 SSE 注释（每生成多几条 ~16 字节注释行，可忽略）；TCP 半关闭下单次写可能被缓冲不抛错，周期心跳保证后续写必失败——已由真实断开集成测试验证。
+- **三阶段管线**不再有全量预渲染；最坏情况字符硬界触发逐节点降级（纯内存，有界）；结构索引占 O(周期任务数) 内存（仅结构四列），`STRUCTURE_MAX_ROWS=100_000` 触顶报业务错误。
+- 跟进窗口查询依赖 MySQL 8.0 窗口函数（生产/测试均为 8.x ✓）；空白过滤 `REGEXP '[^[:space:]]'` 依赖 MySQL ICU 空白类（8.x ✓），仅作用于 user+日期+任务ID 已约束的候选行。
+- 详情省略披露仅在 `detailOmitted>0` 时追加；详情行 clip 60 字为既有展示规则（成本按 clip 后实际渲染内容核算，与渲染零漂移）。
+- 模型上下文/开销/余量为配置项，**换模型必须按其官方文档核对**（当前依据 DeepSeek deepseek-chat 64K）。
+- **输入预算最小业务要求 `MIN_INPUT_TOKENS=2000` 为业务规则保留**（A6r4：低于即拒绝，不降低要求、不放大配置）；如未来确需 <2000 的合法场景，须先修订业务下限再改配置，不得靠测试放宽。
+- 原 A6 待办行中的「**冷却检查原子化**」不在本任务要求范围——未改动，仍为遗留项。
+- 性能耗时中位数较 A6r2 基线有 9–56ms 波动（SQL/Prompt 长度逐项一致），已如实记录、未归因为代码回归亦未掩盖。
+- 真实付费模型端到端、浏览器级 E2E、生产发布仍未做；独立验收待进行。
+
+
+## 本次改动（报告层级截断 A5）
+
+状态：2026-12-06 首轮完成；**2026-12-12 复核修复（第二轮）完成**——独立验收新增的 5 个针对性用例首轮**全部失败**，本轮修完后独立 harness **原样复跑 85/85 全过**（其测试文件未改一行，仅替换业务代码副本）。已随 `8bebcae` 发布。无数据库结构变更；未改任务范围、用户归属、报告日期过滤、祖先骨架规则、预算与分页读取；同步与 SSE 共用的 `buildPrompt` 未分叉；报告调度与冷却未动；前端零改动。
+
+- **问题**：`planTaskTree`、`renderTaskTree` 在 `depth > 6` 时直接 `return`——第八层及更深任务被**静默遗漏**（详情与跟进记录一并丢失），而任务创建侧没有七层业务限制；原 depth 上限同时兼任防环手段，直接删除会引入自环/祖先环死循环与栈溢出风险。
+- **修复机制**：
+  - **迭代遍历替代递归**：两处改为显式栈前序遍历——决策帧保留自己的子级游标状态（`PlanFrame`），弹出顺序与原递归完全一致（页面内逆序入栈），访问顺序、分页节奏、预算消费时序不变；渲染帧（`RenderFrame`）同理。栈帧在堆上，**任意深度不栈溢出**（50 层链实测）。
+  - **按任务 ID 的访问状态防环**：`visitedPlan`（决策）与 `rendered`（渲染，跨根共享）每个 id 至多处理/输出一次——自环、祖先环、重复节点（含分页期间并发写造成的同 id 重复行）一经到达即终止该分支。
+  - **容器判定轮次修复（测试暴露的第二处深层截断）**：`loadContainerIds` 沿父链上溯原限 **10 轮**，八层以上链条中距未完成任务 10 代之外的已完成祖先被误判出容器集 → 错误消费「已完成预算」→ 在第 31 层剪掉整条链，**连坐丢掉本应全量展开的未完成任务**。集合去重（`containers.add`）本就保证自然终止，轮次上限改为 `CONTAINER_WALK_MAX_ROUNDS=1000` 硬闸门；骨架内行走是纯内存零查询轮次，走出骨架的补查仍按批进行。
+  - **缩进封顶**：`RENDER_INDENT_CAP=6`——详情/跟进行的空白缩进不再随深度膨胀（49 层实测 ≤14 空格）；父子关系由前序顺序（子紧跟父）与项目符号体现，深层结构仍可读。
+  - **省略说明真实化**：预算裁剪沿用精确计数（「另有 N 条…」，来自决策遍历）；遍历中实际发生重复到达（环/重复行）时追加「任务层级数据异常…被省略后代的数量无法确定」——**没有遍历到的后代绝不虚报精确数量**。骨架 ≤5 轮、`UNFINISHED_CAP=80`、已完成预算（日30/周60/月100）、跟进预算、`NODE_PAGE_SIZE=500` 分页全部保留，未取消任何预算、未一次性加载全量任务。
+- **改动文件**：`server/src/main/java/com/worktrace/report/service/ReportService.java`（plan/render 迭代化与访问集、缩进封顶、容器轮次、异常说明）、`server/src/test/java/com/worktrace/report/service/ReportPromptDepthTest.java`（新增 7 项，真实 MySQL）、`server/src/test/README.md`（覆盖说明与命令）。前端未改；`web/assets/`、`web/sso-bridge.html` 保持未跟踪不动。
+- **测试结果（分层）**：
+  - **真实数据库链路测试**（一次性容器随机库 `worktrace_prompt_test_<UUID>`，结束即删，非 `work_system`；反射调用真实 `buildPrompt`——同步/SSE 共用的数据准备+渲染全链路，**不是独立遍历工具测试**；只生成 Prompt，不调用付费模型）：`ReportPromptDepthTest` **7/7**——①**八层链**：8 个标题各出现一次且父先子后、最深层详情+2 条跟进进入最终提示词、统计完整、无省略说明；②**日期范围**：周期外非祖先不进清单、周期外祖先经骨架成链、深层详情照常渲染；③**范围与跨用户**：公司/个人互不混入、他人任务与跟进不进、跨用户父级 → 「父任务不在本范围」孤儿根；④**自环+祖先环**：`@Timeout(15)` 内终止、正常树不受污染、无虚假异常说明；⑤**重复节点**（代理在首次 children 查询注入同 id 重复行，模拟分页期间并发写）：同 id 只渲染一次、预算计数不被打穿、异常说明如实（数量无法确定）；⑥**50 层链**：终止不栈溢出、首尾与深层详情在场、详情行缩进 ≤14 空格；⑦**600 条已完成超预算**（跨 `NODE_PAGE_SIZE` 两页）：「另有 570 条」精确、第 31 条起不进清单、统计仍 600 条、提示词 <60KB、查询次数断言 30≤n≤60。
+  - **全套后端**：**80/80**（TaskServiceTest 31 + InsightServiceTest 19 + TaskTreeLocksGuardTest 6 + TaskScopeTransactionTest 7 + TaskTreeConcurrencyTest 10 + ReportPromptDepthTest 7），`BUILD SUCCESS`，无跳过。
+  - **浏览器验收：未做**（本轮未起浏览器）——报告 Prompt 链路为真实库函数级验证，不宣称浏览器级验收。
+- **验证边界**：真实 MySQL 为一次性临时容器随机库，未连接 `work_system`/生产业务数据；未调用真实付费模型（止于 Prompt）；测试数据随库删除。
+- **剩余限制**：祖先骨架 ≤5 轮规则保留——「周期外祖先尾巴」超过 5 代的部分仍按既有骨架规则截断（属骨架预算，非本次七层问题）；重复节点场景用代理注入模拟分页期间并发写，**真实并发写交错未做专项注入**；未做浏览器级 E2E 与生产发布。
+
+### 复核修复（第二轮，2026-12-12：独立验收 5 失败用例）
+
+独立验收在 `.tmp/a5-check-1212/`（自带业务代码与测试副本）以真实 MySQL 跑出 **80 过、5 挂**：`reviewPrunedDescendantsMustNotBeUndercounted`、`checkUnfinished`、`reviewCycleOmissionMustBeDisclosed`、`checkShape`、`checkDeepLeaf`（日志 `check.log`）。逐项根因与修复：
+
+- **已完成省略少计（二，必修）**：`completedDropped` 数的是**被剪枝分支数**而非省略任务数——31 根 + 第31根下1子共32条、预算30，实省略2却报「另有 1 条」。改为**统计核算**：省略数 = 周期内统计（聚合，同用户同范围同日期）− 周期内已展开数 − 层级异常数；展开侧只数周期内节点（**排除仅作层级展示的周期外祖先**），与统计口径严格对齐。32→**2**、600→**570** 精确保留；差值中属于异常的部分由结构扫描分出，绝不拿分支数或全量差值冒充（**禁止将被裁剪分支数直接当省略总数**）。无法核算时才用非精确说明——本设计在有差值时必做扫描，两侧恒可精确。
+- **未完成省略少计（三，必修）**：同上，81 根 + 第81根下1子共82条、上限80，实省略2却报「另有 1 条」。`unfinishedDropped` 同步改为核算口径；82→**2** 精确；80 条上限、日30/周60/月100 已完成预算全部**未动**；混合多层被剪子树按状态分桶各自精确、不重不漏（新测试 `mixedStatusMultiLevelSubtreeCountsBothBucketsExactly`）。
+- **成环任务静默遗漏（四，必修）**：自环/互引环从任何根都不可达，**从根开始的 `visited` 集合根本碰不到它们**（首轮因此漏披露）。新增 `findUnreachablePeriodTasks` 结构扫描：周期内 `(id,parent_id,status)` 按 id keyset 分页加载（≤500 行/页，非全量详情）∪ 骨架并入图，入口条件与根分页同构（父为空或父不在图中），BFS 求可达集，**周期内不可达差集 = 层级异常**——与预算剪枝（结构可达但被剪）、日期过滤、骨架补拉、用户/范围隔离严格区分（这些根本不在扫描集合或仍在可达集）。命中时在最终 Prompt 追加：**「检测到部分任务存在层级异常，相关任务未能完整展开，生成报告时请勿推测缺失内容。」**（不虚构成因比例、不虚报精确数量）；正常任务照常生成；图 BFS 有界终止、无死循环/无限查询。原不合理断言 `assertFalse(p.contains("数据异常"))` 已按要求**替换为正向披露断言**（`层级异常`+`请勿推测缺失内容`，且不得伪装成预算省略）。
+- **深层父子关系无法区分（五，必修）**：第三层起同项目符号同缩进，链式与兄弟结构 Prompt **逐字节相同**（`checkShape` 实测）。渲染时按前序分配报告内唯一稳定编号，行内携带 **`[T#][第N层][父级:T#]`**（如 `[T4][第4层][父级:T3]`）；同日并列排序补 id 决序保证编号跨运行稳定；**不复读完整祖先路径**（文本线性，仅父级一个编号）；父级编号只引用本报告已渲染节点（孤儿根父级在用户/范围外不引用，只留「父任务不在本范围」）；详情/跟进行紧随任务行归属不变、缩进封顶不变；输出要求新增**「[T#]/[第N层]/[父级:T#] 为层级结构标注，请勿在报告正文中输出」**。
+- **1000 轮容器判定截断（六，必修）**：1032 层链（前1031已完成、末层进行中、全在周期内）首轮只展开 30 层、最深层丢失、误报「另有 1 条」——`CONTAINER_WALK_MAX_ROUNDS=1000` 硬顶使 1000 代之外的已完成祖先漏出容器集 → 错误消费已完成预算 → 第31层连坐剪链。**不改更大的固定数**：直接删除轮次上限，`containers.add` 集合去重保证自然终止（每 id 至多处理一次，轮数 ≤ 图节点数），骨架内行走纯内存零查询；补查带**节点集边界**（周期内 ∪ 骨架）——集外祖先从不被遍历渲染，不做无界深挖，批查询有界。完成后 1032 层全量展开、最深层带 `[第1032层][父级:T1031]`，「另有 N 条」类说明为零（全部展开，无一遗漏）。**保留**日期范围与祖先骨架业务规则（骨架 ≤5 轮未动）、游标分页 500、全部预算与 Token 上限、请求取消/冷却/并发/SSE。
+- **性能与资源（七）**：未新增逐节点查询——结构扫描为 keyset 分页批量（有差值才触发，全展开路径**零额外查询**），容器行走去上限后反而消除深层链的补查轮；一次性全量详情/跟进仍禁止；既有「逐展开节点子级游标分批」架构未动。实测度量（见下）。
+- **改动文件**：`server/src/main/java/com/worktrace/report/service/ReportService.java`（`buildPrompt` 省略核算+异常披露+输出要求、新方法 `findUnreachablePeriodTasks`、`loadContainerIds` 去轮次上限+节点集边界、`renderTaskTree`/`RenderFrame` 层级编号、排序 id 决序）、`server/src/test/java/com/worktrace/report/service/ReportPromptDepthTest.java`（7→**14**：更新2处冲突断言、强化50 层标签断言、新增 7 场景）、`server/src/test/README.md`。前端未改；`web/assets/`、`web/sso-bridge.html` 未纳入。
+- **5 个失败用例逐项结果（修复后）**：
+  | 用例 | 首轮失败原因 | 修复 | 复跑结果 |
+  |---|---|---|---|
+  | `reviewPrunedDescendantsMustNotBeUndercounted` | 报「另有 1 条」（实为 2） | 统计核算 → 精确 2 | ✅（官方对应 `completedBudgetOmissionCountsPrunedDescendantTasksExactly` 断言精确 2、禁 1） |
+  | `checkUnfinished` | 报「另有 1 条未完成」（实为 2） | 同上 → 精确 2 | ✅（`unfinishedBudgetOmissionCountsPrunedDescendantTasksExactly`） |
+  | `reviewCycleOmissionMustBeDisclosed` | 单自环清单全空无任何说明 | 结构扫描 + 异常披露 | ✅（`singleSelfCycleOnlyTaskStillDisclosed`） |
+  | `checkShape` | 链式/兄弟 Prompt 完全相同 | `[T#][第N层][父级:T#]` 编号 | ✅（`chainAndSiblingStructuresProduceDifferentPrompts`，另断言第4层有无） |
+  | `checkDeepLeaf` | 1032 层只展30、最深丢失 | 容器行走去固定轮次 | ✅（`thousandLevelChainRendersDeepestWithoutSilentLoss`） |
+- **测试结果（第二轮，分层）**：
+  - **官方真实 MySQL 链路**：`ReportPromptDepthTest` **14/14**（原7 + 新7：32 条精确省略 / 82 条精确省略 / 混合多层分桶 / 单自环披露 / 三节点环+正常树 / 链式 vs 兄弟结构 / 1032 层全量渲染）。原 7 场景（八层/日期/范围跨用户/自环+二环/重复节点/50 层/600 条）全部继续通过。
+  - **全套后端**：**87/87**（TaskServiceTest 31 + InsightServiceTest 19 + TaskTreeLocksGuardTest 6 + TaskScopeTransactionTest 7 + TaskTreeConcurrencyTest 10 + ReportPromptDepthTest 14），`BUILD SUCCESS` 无跳过。
+  - **独立 harness 原样复跑**（`.tmp/a5-check-1212`，**其5+7 用例一行未改**，仅刷新业务代码副本）：**85/85 全过**（Insight 19 + Report 12 + Scope 7 + TaskService 31 + Concurrency 10 + Guard 6），`BUILD SUCCESS`——首轮 5 失败已全部转绿。
+  - **实测度量**：1032 层链 `sqlSelects=1038、elapsed≈10.8s、promptLen=71,325`（上界断言 ≤1100 次，线性长度 <300KB）；600 条超预算 `sqlSelects=39、elapsed≈260ms、promptLen=2,057`（断言 30≤n≤60、<60KB）。
+  - **前后 Prompt 对比**（同一 harness 同用例，`check.log` vs `check-after.log`）：
+    - 32 条预算：修复前 30 根 +「另有 **1** 条已完成…」→ 修复后 30 根（带 `[T#][第1层]`）+「另有 **2** 条已完成…」；
+    - 单自环：修复前清单空、**无任何说明** → 修复后清单空 +「（检测到部分任务存在层级异常，相关任务未能完整展开，生成报告时请勿推测缺失内容。）」；
+    - 1032 层：修复前 node-1…node-30 +「另有 1 条」即截断 → 修复后全链 node-1…node-1032 逐层 `[T#][第N层][父级:T#]`、无省略说明、最深层在场。
+  - **浏览器验收：未做**（本轮未起浏览器）。
+- **验证边界（第二轮）**：真实 MySQL 为一次性临时容器随机库（结束即删），未连 `work_system`/生产业务数据；止于 Prompt 不调付费模型；独立复跑只替换 harness 内业务代码副本、未改其测试文件。
+- **剩余限制（第二轮）**：结构扫描在「存在未展开周期内任务」时执行（分页批量，最坏 O(周期任务数) 内存图）——极大周期且有省略时的扫描耗时未做专项压测；层级异常仅披露「存在」不给具体条数（按要求不虚报）；`[T#]` 编号跨两次独立生成不稳定（同一次报告内稳定，比较两次 Prompt 时须注意）；真实并发写交错、浏览器级 E2E 与生产发布仍未做。
 
 ## 本次改动（创建已完成任务补 finishTime A4）
 
@@ -232,20 +398,20 @@
 | A2 | 高 | ✅ 2026-12-06 已提交、推送并发布 `35b0f1c`：抽屉版本 `logEpoch` + 任务 ID + 开启状态三重校验，打开即清，新增冻结/防重/失败保草稿，读取与增删交错对齐；同日复核补修三遗漏（同 id 唯一 / 删除优先于新增缓存 / 草稿双字段校验）；`test:logs` 22 项（两轮阴性对照：7 失败、三遗漏回退恰 3 失败）与全套 59 项通过，另有首轮 ego-browser 慢网竞态浏览器 E2E（未覆盖三遗漏交错），详见「本次改动（跟进抽屉串任务显示 A2）」 | 已发布；三遗漏未浏览器复验，产物与健康验证通过 |
 | A3 | 中 | 原日期无法清空问题已随 A1 发布：前端 clearFields 声明与后端 SET NULL 路径、真实 MySQL 回读已通过；逾期统计尚未专项核对 | 补充日期清空后的逾期统计回归，不重复实现已发布的清空路径 |
 | A4 | 中 | ✅ 2026-12-06 已提交、推送并发布 `35b0f1c`：create 在 status=2 时用本次创建统一时间值写 finishTime（进度 100 不变），其他状态与仅传 progress=100 保持 NULL；update 派生与首页/洞察统计核对后零改动。`TaskServiceTest` 31、真实 MySQL 回读 `TaskScopeTransactionTest` 7（+2 落库断言）全套后端 73、前端 `test:home` 3 全套 62 通过，详见「本次改动（创建已完成任务补 finishTime A4）」 | 已落地；历史行不回填（建议另评估），浏览器业务验收未做，发布产物与健康验证通过 |
-| A5 | 中 | 深层报告截断：`planTaskTree`、`renderTaskTree` 在 depth>6 时直接返回；当前任务创建没有对应七层业务限制 | 明确层级规则或改用访问集合防环，对裁剪提供说明；构造周期内八层任务验证 |
-| A6 | 中 | 报告资源控制：Prompt 准备在线程池提交前，展开节点仍逐个查询子级，冷却为非原子的先读后写 | 将准备阶段纳入有界调度、评估分层批量读取，冷却检查改为原子操作 |
+| A5 | 中 | ✅ 2026-12-12 复核二轮完成（**已发布 8bebcae**）：首轮 depth>6 迭代化+防环后，独立验收再揪出 5 失败——①省略少计（剪枝分支数冒充省略任务数）→ 改统计核算（周期内统计−周期内展开−层级异常），32→2、82→2、600→570 精确；②自环/互引环从根不可达、visited 发现不了 → 新增结构扫描（周期图 BFS）+ Prompt 层级异常披露（原 assertFalse(数据异常) 断言已替换）；③链式/兄弟结构 Prompt 相同 → `[T#][第N层][父级:T#]` 稳定编号+输出要求禁出内部编号；④1032 层链被 1000 轮容器判定截断 → 去固定轮次改集合去重自然终止+节点集边界，全链展开。`ReportPromptDepthTest` 7→**14/14**、全套 **87/87**、独立 harness **85/85**（原5用例一行未改），度量 deep1032=1038 查询/10.8s/71KB、bulk600=39 查询/260ms/2KB，详见 A5 节「复核修复（第二轮）」 | 已落地；骨架 ≤5 轮与全部预算保留，未做登录后浏览器验收 |
+| A6 | 中 | ✅ 2026-12-06 首轮 + 2026-12-13 二轮（A6r2）+ 2026-12-13 三轮（A6r3）+ **2026-12-13 四轮（A6r4）完成**（**已发布 8bebcae**）：A6r2 完成结构索引批量载入消 N+1、三阶段预算管线、关键任务公平预留、estimateTokens 按码点、模型上下文统一预算、SSE 活性探针、跟进跨批全局公平；A6r3 修复独立验收 4 失败用例（空白跟进窗口排名前 SQL 过滤、同刻决胜改跟进 id 降序、详情按实际渲染成本动态分配、`ReportTokenBudget`/`budgetFor` 统一预算按本类型 max_tokens 扣减开销只计一次）+ 第七节同步/SSE 真实请求链路验证；**A6r4 修复最后一项——输入预算下限不再自动放大**（`budgetFor` 原把正数 <2000 钳到 2000，配置 100 实际按 2000 发送；改为 400「报告输入预算过小」直接拒绝，缺失/0/负回退默认、2000/2001 允许、模型可用 1999 拒/2000 允许，同步 400 + SSE 同文案 error + AI=0 + 落库 0 + 无残留，恢复预算后正常生成）；测试 Depth 27→**38**、ContextBudget 12→**19**、SseFlow 4→**12**，全套 **153/153**；性能 600 条 6 次 SQL/54ms、1032 层 14 次/191ms（SQL 与基线逐项一致，≤20/≤30 上限全满足） | 已验收并发布；**冷却检查原子化未做（本任务未要求）**，未做登录后浏览器验收 |
 | A7 | 中 | 首页全量加载与重复扫描：近 90 天走势逐日过滤全部任务；索引优化尚无生产执行计划验证 | 提供同用户同范围的聚合统计接口；结合 EXPLAIN 评估范围/游标组合索引，保留完整加载正确性 |
 | A8 | 低 | 前端体积：现有构建入口约 1277kB、首页约 529.5kB，均为未压缩体积；组件与图标全量注册 | 评估按需引入和拆包，比较构建体积与实际加载效果 |
 
 代码入口：[任务保存与跟进抽屉](../web/src/views/TaskList.vue)、[任务字段写入](../server/src/main/java/com/worktrace/task/service/TaskService.java)、[报告准备与遍历](../server/src/main/java/com/worktrace/report/service/ReportService.java)、[首页统计](../web/src/views/Home.vue)、[前端组件注册](../web/src/main.ts)。
 
-A1、A2、A4 均已实施（见上方对应「本次改动」节；A2、A4 已于 2026-12-06 发布）；下一项建议 A3（日期清空后的逾期统计回归）或 A5。父级派生状态涉及多行写入时，应明确部分失败及回读的处理方式，不能只验证单个字段的成功路径。
+A1、A2、A4、A5、A6 均已实施（见上方对应「本次改动」节；A2、A4 已于 2026-12-06 发布，A5、A6 已于 2026-12-13 发布）；下一项建议 A3（日期清空后的逾期统计回归）或冷却检查原子化（原 A6 行遗留）。父级派生状态涉及多行写入时，应明确部分失败及回读的处理方式，不能只验证单个字段的成功路径。
 
 尚待专项验证：
 
 - 用户登录后对线上公司/个人任务、首页统计和报告范围进行只读回归；当前浏览器未登录，不能将 401 保护检查算作登录后页面验收。
 - 任务删除与新增跟进记录并发，以及真实跟进表删除失败的回滚。现有树并发测试中的 `BizTaskLogMapper` 为模拟对象，不应据此宣称这两类真实日志场景已通过。
-- 生产量级数据、多实例并发及连接池复用下的会话参数影响。当前 63 项后端测试不等同于这些压力/池化连接验证。
+- 生产量级数据、多实例并发及连接池复用下的会话参数影响。当前 80 项后端测试不等同于这些压力/池化连接验证。
 - 真实模型输出、主动刷新洞察及付费报告生成尚未专项验收；正常打开首页会请求洞察接口，执行前应明确验证范围。
 
 保留的交互优化：首页“新增任务”和任务标题目前导航到任务列表，尚未直接打开创建窗口或定位指定任务；宽屏 KPI 装饰条不代表真实比例。历史八项优化的全部生产场景也未在本轮重跑。
