@@ -87,3 +87,24 @@ ai:
   api-key: ${AI_API_KEY:}
   # DeepSeek: deepseek-chat ｜ OpenAI: gpt-4o-mini
   model: deepseek-chat
+  # A6：报告 Prompt 输入 Token 预算（与输出 max_tokens 分开；按报告类型配置，单位=Token）
+  # 估算口径（estimateTokens，按 Unicode 码点分类）：Emoji/组合序列每个码点 4 Token（直接计入、
+  # 不再除以4）；中文/罕见汉字/假名/谚文/CJK标点/全角 = 1 Token/字；ASCII = 4 字符/Token；
+  # 其他非 ASCII = 1 Token/码点。属保守近似（中文接近或略高、Emoji 偏高），但不保证一定 ≥ 真实
+  # Token——另有独立字符硬限制（250000 字符）与发送前 messages 终检兜底。
+  # 实际有效预算 = min(本配置, 模型上下文 - 系统提示开销 - 消息封装开销 - 输出max_tokens - 安全余量)。
+  # 缺失走默认（48000/54000/58000）；配置 ≤0 回退默认（告警）；正数低于最低业务要求 2000 直接
+  # 拒绝生成（业务错误 400「报告输入预算过小，最低需要2000 Token…」，A6r4 绝不自动放大用户配置）；
+  # 正数 ≥2000 按 min(配置, 模型可用容量) 生效；模型可用容量低于 2000 时返回业务错误，
+  # 绝不放宽到超过模型容量，也不把小正数当缺失处理。
+  prompt-input-budget:
+    daily: 48000
+    weekly: 54000
+    monthly: 58000
+  # 模型上下文容量（Token）。依据：DeepSeek 官方文档（platform.deepseek.com → deepseek-chat）
+  # 标称 64K 上下文（65536）——换模型必须按其官方文档调整，不凭空假设容量。
+  model-context-tokens: 65536
+  # 系统提示词开销 / 消息封装开销 / 安全余量（Token；估算口径见上）
+  system-prompt-overhead-tokens: 64
+  message-overhead-tokens: 32
+  safety-margin-tokens: 1024

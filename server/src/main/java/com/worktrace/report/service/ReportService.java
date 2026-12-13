@@ -39,8 +39,13 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -55,7 +60,9 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -328,7 +335,7 @@ public class ReportService {
         String prompt = buildPrompt(userId, scope, req.reportType(), req.startDate(), req.endDate());
 
         // ③ 调用大模型（输出上限按报告类型）
-        String markdown = callChatModel(prompt, outputBudget(req.reportType()));
+        String markdown = callChatModel(prompt, req.reportType());
 
         // ④ Markdown 报告落库
         BizReport report = new BizReport();
@@ -354,6 +361,350 @@ public class ReportService {
 
     /** 单任务最多引用的跟进记录条数 */
     private static final int LOGS_PER_TASK = 3;
+
+    /**
+     * 渲染缩进层数上限（A5）：详情/跟进行的空白缩进封顶，深层任务链不再让缩进无限膨胀；
+     * 父子关系由前序渲染顺序（子紧跟父）与项目符号体现。
+     */
+    private static final int RENDER_INDENT_CAP = 6;
+
+    /** 稳定排序：(plan_date 空值靠后, id)——与原游标分页 ORDER BY 完全一致，批量载入后内存排序复用 */
+    private static final Comparator<BizTask> BY_PLAN_ID = Comparator
+            .comparing(BizTask::getPlanDate, Comparator.nullsLast(Comparator.naturalOrder()))
+            .thenComparing(BizTask::getId);
+
+    /** 跟进稳定排序：createTime 降序、同刻 id 降序（读取分组与全局选择共用） */
+    private static final Comparator<BizTaskLog> LOG_TIME_DESC = (a, b) -> {
+        LocalDateTime ta = a.getCreateTime();
+        LocalDateTime tb = b.getCreateTime();
+        if (ta != null && tb != null) {
+            int c = tb.compareTo(ta);
+            if (c != 0) {
+                return c;
+            }
+        } else if (ta != null) {
+            return -1;
+        } else if (tb != null) {
+            return 1;
+        }
+        Long ia = a.getId();
+        Long ib = b.getId();
+        return Long.compare(ib == null ? Long.MIN_VALUE : ib, ia == null ? Long.MIN_VALUE : ia);
+    };
+
+    /* ══ A6：批量结构读取 / 输入预算 / 资源保护 ══ */
+
+    /** 详情（明细列）分批 IN 的批大小：避免超大 SQL、超长参数列表与瞬时内存尖峰 */
+    private static final int DETAIL_BATCH_SIZE = 300;
+    /** 跟进记录分批 IN 的批大小（同上） */
+    private static final int LOG_BATCH_SIZE = 300;
+    /** 结构扫描行数硬上限：防止超大周期把结构索引撑爆（触顶按业务错误明确提示，不静默截断） */
+    private static final int STRUCTURE_MAX_ROWS = 100_000;
+    /** 输入预算下限（Token）：保证头部 + 输出要求 + 省略/压缩说明能完整放入 */
+    private static final int MIN_INPUT_TOKENS = 2_000;
+    /** 正文之外的固定预留（Token）：各类说明行 + 压缩标记 + 余量（估算口径同 estimateTokens） */
+    private static final int BODY_RESERVE_TOKENS = 500;
+    /** 输入预算安全默认（DeepSeek 64K 上下文 − 输出 − 系统提示 − 安全余量；配置缺失/非法时回退） */
+    private static final int DEFAULT_INPUT_BUDGET_DAILY = 48_000;
+    private static final int DEFAULT_INPUT_BUDGET_WEEKLY = 54_000;
+    private static final int DEFAULT_INPUT_BUDGET_MONTHLY = 58_000;
+
+    /**
+     * A6：Prompt 输入 Token 预算（按报告类型；与输出 max_tokens 相互独立）。
+     * Spring 配置 {@code ai.prompt-input-budget.daily|weekly|monthly}，缺省用字段初始化值；
+     * 配置 ≤0 视为非法回退默认（告警）；<b>正数但低于 {@link #MIN_INPUT_TOKENS} 直接拒绝生成
+     * （A6r4，绝不自动放大用户配置）</b>；正数 ≥ 下限按 min(配置, 模型可用容量) 生效。
+     */
+    @Value("${ai.prompt-input-budget.daily:48000}")
+    private int promptInputBudgetDaily = DEFAULT_INPUT_BUDGET_DAILY;
+
+    @Value("${ai.prompt-input-budget.weekly:54000}")
+    private int promptInputBudgetWeekly = DEFAULT_INPUT_BUDGET_WEEKLY;
+
+    @Value("${ai.prompt-input-budget.monthly:58000}")
+    private int promptInputBudgetMonthly = DEFAULT_INPUT_BUDGET_MONTHLY;
+
+    /**
+     * 保守 Token 估算（无分词器依赖时的兼容做法，误差方向偏安全）：
+     * 中日韩文字 ≈1 token/字（DeepSeek 中文实际约 0.6~1 字/token，取 1 = 高估不超支）；
+     * 其余字符（西文/数字/符号）≈4 字符/token；emoji（代理对）≈4 token。
+     * 因估算 ≥ 实际，按估算控预算不会超发；精确分词器接入后可替换本方法。
+     * 由 est×4 ≥ 字符数恒成立，Token 预算同时隐含字符硬上限（不做整段 substring 截断）。
+     */
+    /**
+     * Token 估算（按 Unicode Code Point 遍历，A6r2 修正）——分类与口径：
+     * <ul>
+     *   <li>Emoji/组合序列（象形文字、杂项符号、ZWJ、VS16、区域指示符等）：**每个码点 4 Token，
+     *       直接计入、不再参与 ÷4**（修复了「+4 后再除以 4 = 1」的错误）；</li>
+     *   <li>中文/罕见汉字（含扩展 B~F 等补充平面）/假名/谚文/CJK 标点/全角：1 Token/字；</li>
+     *   <li>ASCII（字母/数字/标点/空格）：4 字符/Token；</li>
+     *   <li>其他非 ASCII（组合符、西里尔、阿拉伯等）：保守按 1 Token/码点。</li>
+     * </ul>
+     * 用 long 累加后夹到 int，超长文本不溢出、不为负。
+     * 估算为**近似**：方向上偏保守（中文接近或略高、Emoji 偏高、西文按常见4字符/token），
+     * 但不构成「一定 ≥ 真实 Token」的保证——因此另设独立字符硬限制
+     * （{@link #PROMPT_CHAR_HARD_LIMIT}）与发送前终检兜底；接入精确分词器时替换本方法即可。
+     */
+    static int estimateTokens(String s) {
+        if (s == null || s.isEmpty()) {
+            return 0;
+        }
+        long cjk = 0;
+        long emojiTokens = 0;
+        long ascii = 0;
+        long nonAscii = 0;
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            i += Character.charCount(cp); // 按码点前进：代理对不拆分
+            if (isEmojiCodePoint(cp)) {
+                emojiTokens += 4; // 每个 Emoji 码点固定 4 Token，绝不再除以 4
+            } else if (isCjkCodePoint(cp)) {
+                cjk++;
+            } else if (cp < 0x80) {
+                ascii++;
+            } else {
+                nonAscii++; // 其他非 ASCII：1 Token/码点 保守计
+            }
+        }
+        long tokens = cjk + emojiTokens + nonAscii + (ascii + 3) / 4;
+        return tokens > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) tokens;
+    }
+
+    private static boolean isCjkCodePoint(int cp) {
+        return (cp >= 0x4E00 && cp <= 0x9FFF)    // CJK 统一表意
+                || (cp >= 0x3400 && cp <= 0x4DBF)  // 扩展 A
+                || (cp >= 0x20000 && cp <= 0x2FA1F) // 扩展 B~F、兼容表意（罕见汉字，含补充平面代理对码点）
+                || (cp >= 0x3040 && cp <= 0x30FF)  // 假名
+                || (cp >= 0xAC00 && cp <= 0xD7AF)  // 谚文
+                || (cp >= 0x3000 && cp <= 0x303F)  // CJK 标点
+                || (cp >= 0xFF00 && cp <= 0xFFEF); // 全角形式
+    }
+
+    private static boolean isEmojiCodePoint(int cp) {
+        return (cp >= 0x1F000 && cp <= 0x1FAFF) // 表情符号/象形文字/补充符号与道具
+                || (cp >= 0x2600 && cp <= 0x27BF)   // 杂项符号 + 装饰符号
+                || (cp >= 0x2B00 && cp <= 0x2BFF)   // 杂项符号与箭头
+                || cp == 0x200D                      // ZWJ（Emoji 组合序列）
+                || cp == 0xFE0F                       // 变体选择符 VS16
+                || (cp >= 0xE0020 && cp <= 0xE007F); // 标签字符（旗帜序列）
+    }
+
+    /* ── A6r2：模型上下文与统一预算（配置可按模型/接口扩展） ── */
+
+    /**
+     * 模型上下文容量（Token）。依据：DeepSeek 官方文档（platform.deepseek.com → deepseek-chat）
+     * 标称 64K 上下文（65536）。**换模型必须按其官方文档调整本配置**，不凭空假设容量。
+     */
+    @Value("${ai.model-context-tokens:65536}")
+    private long modelContextTokens = 65536L;
+
+    /** 系统提示词开销（固定 system 消息的估算余量；实际 system 文本约 30+ Token） */
+    @Value("${ai.system-prompt-overhead-tokens:64}")
+    private int systemPromptOverheadTokens = 64;
+
+    /** 消息封装开销（messages 数组、role/content 字段等 JSON 结构） */
+    @Value("${ai.message-overhead-tokens:32}")
+    private int messageOverheadTokens = 32;
+
+    /** 安全余量（防止估算误差与生成期波动顶到上下文上限） */
+    @Value("${ai.safety-margin-tokens:1024}")
+    private int safetyMarginTokens = 1024;
+
+    /** 正文/整串 Prompt 的独立字符硬限制——不依赖 Token 估算准确性（估算偏差时的兜底） */
+    private static final int PROMPT_CHAR_HARD_LIMIT = 250_000;
+
+    /** 固定系统提示词（messages 与发送前终检共用同一文本，保证口径一致；包级可见供测试核对一致性） */
+    static final String SYSTEM_PROMPT = "你是一个专业的工作汇报助手，输出结构化的 Markdown 报告。";
+
+    /**
+     * 统一预算对象（不可变，A6r3）：准备/渲染/发送三阶段共用同一计算入口 {@link #budgetFor}，
+     * 杜绝「准备按日报 800、终检按月报 2200」一类口径漂移。字段全部 long 运算防整数溢出。
+     * <ul>
+     *   <li>{@code systemPromptTokens} = max(系统提示预留配置, 实际 system 消息估算)——
+     *       预留与实际估算取最大值，<b>只计一次</b>，不重复累加；</li>
+     *   <li>{@code effectiveUserPromptBudget} = min(报告类型配置输入预算,
+     *       上下文 − 系统提示预算 − 消息封装 − 实际输出 max_tokens − 安全余量)；</li>
+     *   <li>{@code characterHardLimit} = 独立字符硬限制（不依赖 Token 估算准确性）。</li>
+     * </ul>
+     */
+    static final class ReportTokenBudget {
+        final String reportType;
+        final long modelContextTokens;
+        final long configuredInputBudget;
+        final long systemPromptTokens;
+        final long messageOverheadTokens;
+        final long outputTokens;
+        final long safetyMarginTokens;
+        final long effectiveUserPromptBudget;
+        final int characterHardLimit;
+
+        ReportTokenBudget(String reportType, long modelContextTokens, long configuredInputBudget,
+                          long systemPromptTokens, long messageOverheadTokens, long outputTokens,
+                          long safetyMarginTokens, long effectiveUserPromptBudget,
+                          int characterHardLimit) {
+            this.reportType = reportType;
+            this.modelContextTokens = modelContextTokens;
+            this.configuredInputBudget = configuredInputBudget;
+            this.systemPromptTokens = systemPromptTokens;
+            this.messageOverheadTokens = messageOverheadTokens;
+            this.outputTokens = outputTokens;
+            this.safetyMarginTokens = safetyMarginTokens;
+            this.effectiveUserPromptBudget = effectiveUserPromptBudget;
+            this.characterHardLimit = characterHardLimit;
+        }
+    }
+
+    /**
+     * 统一预算计算入口（A6r3 公式、A6r4 下限语义）：准备阶段（{@link #effectiveInputBudget}）与
+     * 发送终检（{@link #enforceFinalInputBudget}）都从这里取预算——同一配置下结果确定一致。
+     *
+     * <p>异常配置处理：
+     * <ul>
+     *   <li>输入预算配置 ≤0（含缺失回退后的默认值以外的非法值）→ 回退类型安全默认并告警；</li>
+     *   <li>上下文 ≤0 → 回退 65536；系统提示预留/消息封装/安全余量负数 → 钳为 0
+     *       （负数不得反向放大预算）；</li>
+     *   <li><b>模型可用输入容量 &lt; {@link #MIN_INPUT_TOKENS} → 明确业务错误</b>
+     *       （上下文过小/输出超容量/开销或余量过大），绝不放宽到超过模型容量；</li>
+     *   <li><b>用户明确配置的正数经 min 钳制后仍低于 {@link #MIN_INPUT_TOKENS} → 明确业务错误，
+     *       绝不自动放大到下限</b>（A6r4：配置 100 就按 100 生效判断，低于最低业务要求即拒绝）；</li>
+     *   <li>配置超过模型可用容量 → 由 min 安全钳到可用容量（不算放大，是收紧）。</li>
+     * </ul>
+     *
+     * <p>公式（不变）：可用 = 上下文 − 系统提示预算 − 消息封装 − 实际输出 max_tokens − 安全余量；
+     * 生效 = min(用户有效配置, 可用)。
+     */
+    private ReportTokenBudget budgetFor(String reportType) {
+        long configured = switch (reportType) {
+            case "WEEKLY" -> promptInputBudgetWeekly;
+            case "MONTHLY" -> promptInputBudgetMonthly;
+            default -> promptInputBudgetDaily;
+        };
+        if (configured <= 0) {
+            log.warn("报告输入预算配置非法（{}={}），回退安全默认值", reportType, configured);
+            configured = switch (reportType) {
+                case "WEEKLY" -> DEFAULT_INPUT_BUDGET_WEEKLY;
+                case "MONTHLY" -> DEFAULT_INPUT_BUDGET_MONTHLY;
+                default -> DEFAULT_INPUT_BUDGET_DAILY;
+            };
+        }
+        long context = modelContextTokens;
+        if (context <= 0) {
+            log.warn("模型上下文配置非法（{}），回退默认 65536", context);
+            context = 65536L;
+        }
+        long sysReserve = systemPromptOverheadTokens;
+        if (sysReserve < 0) {
+            log.warn("系统提示预留配置非法（{}），按 0 处理", sysReserve);
+            sysReserve = 0;
+        }
+        long msgOverhead = messageOverheadTokens;
+        if (msgOverhead < 0) {
+            log.warn("消息封装开销配置非法（{}），按 0 处理", msgOverhead);
+            msgOverhead = 0;
+        }
+        long margin = safetyMarginTokens;
+        if (margin < 0) {
+            log.warn("安全余量配置非法（{}），按 0 处理", margin);
+            margin = 0;
+        }
+        // 系统提示预算 = max(预留配置, 实际 system 消息估算)：只计一次，不重复累加
+        long sysBudget = Math.max(sysReserve, estimateTokens(SYSTEM_PROMPT));
+        long output = outputBudget(reportType);
+        long available = context - sysBudget - msgOverhead - output - margin;
+        if (available < MIN_INPUT_TOKENS) {
+            // 配置错误（上下文过小/输出超容量/系统开销或余量过大）：明确业务错误，绝不放宽到超过模型容量
+            throw new BizException(400, "模型上下文配置过小，无法生成报告");
+        }
+        long effective = Math.min(configured, available);
+        if (effective < MIN_INPUT_TOKENS) {
+            // A6r4：用户明确配置的正数低于最低业务要求 → 拒绝生成，绝不自动放大到下限
+            log.warn("报告输入预算过小（{}={}，按模型可用钳制后={}），低于最低 {}，拒绝生成",
+                    reportType, configured, effective, MIN_INPUT_TOKENS);
+            throw new BizException(400, "报告输入预算过小，最低需要" + MIN_INPUT_TOKENS
+                    + " Token，请调整配置后重试。");
+        }
+        return new ReportTokenBudget(reportType, context, configured, sysBudget, msgOverhead,
+                output, margin, effective, PROMPT_CHAR_HARD_LIMIT);
+    }
+
+    /** 生效输入预算（保留原签名供反射测试）：委托统一入口 {@link #budgetFor} */
+    private int effectiveInputBudget(String reportType) {
+        return (int) budgetFor(reportType).effectiveUserPromptBudget;
+    }
+
+    /**
+     * 发送前终检（同步与 SSE 的模型调用共用，A6r3 统一口径）：两条必须同时满足——
+     * <ol>
+     *   <li>用户 Prompt 估算 ≤ 实际用户输入预算（已扣除系统提示/封装/实际输出/余量）；</li>
+     *   <li>实际 system + 实际用户 prompt + 消息封装 + <b>本次实际 max_tokens</b>
+     *       + 安全余量 ≤ 模型上下文容量（完整 messages 对照完整上下文，不重复扣减）。</li>
+     * </ol>
+     * 超限拒绝发送——明确业务错误，不输出 Prompt/密钥/内部细节。
+     */
+    void enforceFinalInputBudget(String reportType, String userPrompt) {
+        enforceFinalInputBudget(budgetFor(reportType), userPrompt);
+    }
+
+    /** 终检（同一预算对象口径）：预算对象由调用方从 {@link #budgetFor} 取得，保证与请求 max_tokens 同源 */
+    private void enforceFinalInputBudget(ReportTokenBudget budget, String userPrompt) {
+        long userEst = estimateTokens(userPrompt);
+        if (userEst > budget.effectiveUserPromptBudget) {
+            log.warn("报告用户 Prompt 估算 {} token 超出输入预算 {}，已拒绝发送",
+                    userEst, budget.effectiveUserPromptBudget);
+            throw new BizException(400, "报告输入超出模型上下文预算，无法发送");
+        }
+        long total = estimateTokens(SYSTEM_PROMPT) + userEst
+                + budget.messageOverheadTokens + budget.outputTokens + budget.safetyMarginTokens;
+        if (total > budget.modelContextTokens) {
+            log.warn("完整 messages 估算 {} token 超出模型上下文 {}，已拒绝发送",
+                    total, budget.modelContextTokens);
+            throw new BizException(400, "报告输入超出模型上下文预算，无法发送");
+        }
+    }
+
+    /** 数据准备被取消（SSE 客户端断开/超时）：尽快中止后续查询与 Prompt 构建，调用方静默收尾 */
+    private static final class CancelledPromptException extends RuntimeException {
+        CancelledPromptException() {
+            super("报告数据准备已取消");
+        }
+    }
+
+    private static void checkCancelled(BooleanSupplier cancelled) {
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            throw new CancelledPromptException();
+        }
+    }
+
+    /**
+     * A6 可观测性：数据准备指标——仅计数与时长，不含 Prompt 全文、任务正文、跟进内容或密钥。
+     * 供性能日志与测试断言共用（同包可见）。
+     */
+    static final class PrepMetrics {
+        String reportType;
+        String scope;
+        int statsTotal;
+        int expanded;
+        int omittedDone;
+        int omittedUnfinished;
+        int unreachable;
+        int compressed;
+        int inputSkipped;
+        int criticalSkipped;
+        /** 因详情实际成本超出剩余预算而降级为 LINE 的候选数（可选内容从简，非任务数量省略） */
+        int detailOmitted;
+        int logsSelected;
+        int structureBatches;
+        int detailBatches;
+        int logBatches;
+        int promptChars;
+        int estTokens;
+        int effectiveBudget;
+        long prepMs;
+        long buildMs;
+    }
+
+    /** 最近一次 buildPrompt 的指标（测试/观测读取；单请求串行构建，无需并发结构） */
+    volatile PrepMetrics lastPrepMetrics;
 
     /**
      * 输出 token 上限（max_tokens）：防失控长文与成本不可控；按报告类型放大。
@@ -390,7 +741,15 @@ public class ReportService {
             return "";
         }
         String t = s.strip().replaceAll("\\s+", " ");
-        return t.length() <= max ? t : t.substring(0, max) + "…";
+        if (t.length() <= max) {
+            return t;
+        }
+        int end = max;
+        // 不在 UTF-16 代理对中间截断：末位是高位代理时回退一格，避免产生无效 Unicode
+        if (Character.isHighSurrogate(t.charAt(end - 1))) {
+            end--;
+        }
+        return t.substring(0, end) + "…";
     }
 
     /**
@@ -402,7 +761,8 @@ public class ReportService {
      *       任何限量读取都不会让统计变少；</li>
      *   <li><b>树状清单</b>：子任务缩进挂在父任务下；祖先缺失自动补拉（≤5 层回溯）；</li>
      *   <li><b>未完成任务全量展开</b>（上限 {@value UNFINISHED_CAP}）；已完成任务按预算展开，
-     *       超出部分只计数量（「另有 N 条…」说明，计数来自决策遍历，语义不变）；</li>
+     *       超出部分只计数量（「另有 N 条…」说明，数量 = 周期内统计 − 周期内已展开 − 层级异常，
+     *       与展开侧同用户同范围同日期口径，不再拿剪枝分支数当省略任务数）；</li>
      *   <li><b>明细按 Prompt 预算限量</b>：决策遍历游标分批加载子级——只访问「根 + 展开节点的子级」，
      *       根/子节点均 (planDate, id) 稳定排序分页（≤{@value NODE_PAGE_SIZE} 行/页），范围过滤下推 SQL；
      *       被剪枝子树的内部一行不读；标题/正文/优先级等明细列只对展开集读取；</li>
@@ -413,7 +773,41 @@ public class ReportService {
      * <p>数据归属：所有查询均限定 userId —— parentId 一旦指向他人任务 id，查不到，
      * 落为孤儿根（"父任务不在本范围"），别人的任务/跟进不进报告。
      */
+    /** 同步与旧反射入口：无取消信号（SSE 路径走带取消的重载） */
     private String buildPrompt(Long userId, String scope, String reportType, LocalDate startDate, LocalDate endDate) {
+        return buildPrompt(userId, scope, reportType, startDate, endDate, () -> false);
+    }
+
+    /**
+     * 任务数据 → 结构化 Prompt（同步与 SSE 共用的数据准备入口，A6 重载带取消信号）。
+     *
+     * <p>A6 机制：
+     * <ul>
+     *   <li><b>批量结构索引替代逐节点 N+1</b>：周期内任务 (id,parent,status,planDate) 按 id keyset
+     *       分页（≤{@value NODE_PAGE_SIZE} 行/页）一次载入 ∪ 祖先骨架 → 内存索引
+     *       （id→轻量节点、parent→已排序子级、根列表）；决策遍历、容器判定、不可达识别、
+     *       省略核算全部复用该索引，查询次数只随分页批次增长，与层级/展开数无关；</li>
+     *   <li><b>详情/跟进分批 IN</b>（{@value DETAIL_BATCH_SIZE}/{@value LOG_BATCH_SIZE}）：
+     *       去重后分批、每批保留 user+范围（跟进另有日期与范围子查询）隔离，不依赖 IN 默认顺序；</li>
+     *   <li><b>输入 Token 预算</b>：头部/尾部先预留、正文按行原子预估扣减
+     *       （{@link #estimateTokens} 保守估算），触发时优先压缩仅作层级的已完成祖先，
+     *       不做整段 substring 截断；发送前终检预算；</li>
+     *   <li><b>取消</b>：每个分页/批次/节点检查取消信号，SSE 断开后尽快停止查询与构建。</li>
+     * </ul>
+     *
+     * <p>数据归属：所有查询均限定 userId —— parentId 一旦指向他人任务 id，查不到，
+     * 落为孤儿根（"父任务不在本范围"），别人的任务/跟进不进报告。
+     */
+    private String buildPrompt(Long userId, String scope, String reportType, LocalDate startDate, LocalDate endDate,
+                               BooleanSupplier cancelled) {
+        long t0 = System.nanoTime();
+        checkCancelled(cancelled);
+        PrepMetrics metrics = new PrepMetrics();
+        metrics.reportType = reportType;
+        metrics.scope = scope;
+        int effectiveBudget = effectiveInputBudget(reportType);
+        metrics.effectiveBudget = effectiveBudget;
+
         String typeCn = switch (reportType) {
             case "DAILY" -> "日报";
             case "WEEKLY" -> "周报";
@@ -429,6 +823,7 @@ public class ReportService {
         int delayed = num(statsRow, "delayed_cnt");
         int todo = total - done - doing - delayed; // status 非空列：口径同原内存统计（null 视为待办）
         int keyCount = num(statsRow, "key_cnt");
+        metrics.statsTotal = total;
 
         StringBuilder sb = new StringBuilder();
         sb.append("请根据以下任务数据生成一份").append(typeCn).append("，使用 Markdown 格式。\n");
@@ -440,94 +835,223 @@ public class ReportService {
                 .append("，已延期 ").append(delayed).append("）");
         sb.append("；重点标记 ").append(keyCount).append(" 条\n");
         sb.append("\n任务清单（子任务缩进展示；「跟进」为用户对该任务的实际工作叙述，是报告的重要事实依据）：\n");
+        // 尾部（输出要求）先成串并预留预算——说明/压缩标记从固定预留扣，杜绝拼完再截断
+        String tail = buildOutputRequirements(reportType);
 
-        // ② 祖先骨架（必要祖先，≤5 轮补拉）+ 容器判定集（完成节点含未完成后代 → 恒展开）
-        Map<Long, BizTask> skeleton = loadAncestorSkeleton(userId, scope, startDate, endDate);
-        Set<Long> skeletonIds = skeleton.keySet();
-        Set<Long> containerIds = loadContainerIds(userId, scope, startDate, endDate, skeleton);
+        // ② 祖先骨架（必要祖先，≤5 轮补拉）→ 批量结构索引（周期内分页载入 ∪ 骨架）
+        int[] structBatches = {0};
+        Map<Long, BizTask> skeleton = loadAncestorSkeleton(userId, scope, startDate, endDate,
+                structBatches, cancelled);
+        StructureIndex index = loadStructureIndex(userId, scope, startDate, endDate, skeleton,
+                cancelled, structBatches);
+        metrics.structureBatches = structBatches[0];
+        Set<Long> containerIds = computeContainerIds(index, cancelled);
 
-        // ③ 决策遍历（根节点游标分批）：预算规则不变，只访问根与展开节点的子级；
-        //    根/子节点均 (planDate, id) 稳定排序游标分批（≤NODE_PAGE_SIZE/页），一次不返回全部节点
-        Comparator<BizTask> byPlanDate = Comparator.comparing(BizTask::getPlanDate,
-                Comparator.nullsLast(Comparator.naturalOrder()));
-
+        // ③ 决策遍历（内存索引上迭代前序）：预算规则不变；查询为零（结构已批量载入）
         int completedBudget = detailBudget(reportType);
-        int[] seq = {0};                 // 顶层序号
+        int[] seq = {0};
         int[] completedUsed = {0};
         int[] unfinishedUsed = {0};
         int[] completedDropped = {0};
         int[] unfinishedDropped = {0};
         Set<Long> expandedIds = new LinkedHashSet<>();
         Map<Long, Integer> seqById = new LinkedHashMap<>();
-        // 空值段判定：plan_date 为空的行只可能来自祖先骨架（周期内 BETWEEN 排除空值）——
-        // 骨架内存信息证明无空值行的分页跳过空值段探测
-        boolean skeletonHasNullDate = false;
-        Set<Long> nullDateParents = new LinkedHashSet<>();
-        for (BizTask t : skeleton.values()) {
-            if (t.getPlanDate() == null) {
-                skeletonHasNullDate = true;
-                if (t.getParentId() != null) {
-                    nullDateParents.add(t.getParentId());
-                }
-            }
+        Set<Long> visitedPlan = new LinkedHashSet<>(); // A5：按 id 只处理一次（防环/防重复）
+        int[] anomalySkipped = {0};
+        for (BizTask root : index.roots) {
+            planTaskTree(index, root, 0, containerIds, completedBudget, seq,
+                    completedUsed, unfinishedUsed, completedDropped, unfinishedDropped,
+                    expandedIds, seqById, visitedPlan, anomalySkipped, cancelled);
         }
-        NodePager rootPager = new NodePager(userId, scope, null, startDate, endDate, skeletonIds,
-                !skeletonHasNullDate);
-        while (true) {
-            List<BizTask> page = rootPager.nextPage();
-            if (page.isEmpty()) {
-                break;
-            }
-            for (BizTask root : page) {
-                planTaskTree(userId, scope, root, 0, startDate, endDate, skeletonIds, nullDateParents,
-                        containerIds, completedBudget, seq, completedUsed, unfinishedUsed,
-                        completedDropped, unfinishedDropped, expandedIds, seqById);
-            }
-        }
+        metrics.expanded = expandedIds.size();
 
-        // ④ 明细按预算：只读展开集的完整行（标题/正文/优先级/进度/工时/重点）
-        Map<Long, BizTask> detailById = fetchDetailRows(userId, scope, expandedIds);
+        // ④ 展开元数据（A6r2：先只读结构/展示列；正文按需二次读取——被压缩或省略的节点一行正文不读）
+        int[] detailBatches = {0};
+        MetaRows metaRows = fetchExpandedMeta(userId, scope, expandedIds, cancelled, detailBatches);
+        Map<Long, BizTask> metaById = metaRows.byId;
+        Set<Long> withContentIds = metaRows.withContent;
+        metrics.detailBatches = detailBatches[0];
         Map<Long, List<BizTask>> renderChildren = new LinkedHashMap<>();
         List<BizTask> renderRoots = new ArrayList<>();
-        for (BizTask t : detailById.values()) {
+        for (BizTask t : metaById.values()) {
             Long pid = t.getParentId();
-            if (pid != null && detailById.containsKey(pid)) {
+            if (pid != null && metaById.containsKey(pid)) {
                 renderChildren.computeIfAbsent(pid, k -> new ArrayList<>()).add(t);
             } else {
                 renderRoots.add(t);
             }
         }
-        renderRoots.sort(byPlanDate);
-        renderChildren.values().forEach(list -> list.sort(byPlanDate));
+        renderRoots.sort(BY_PLAN_ID);
+        renderChildren.values().forEach(list -> list.sort(BY_PLAN_ID));
 
-        // ⑤ 跟进记录：只查展开集的任务（周期范围/单任务条数/总预算规则不变）
-        Map<Long, List<BizTaskLog>> logsByTask =
-                fetchLogsGroupedByTask(userId, scope, new ArrayList<>(expandedIds), startDate, endDate);
-
-        // ⑥ 树状渲染 + 超额说明（计数来自决策遍历，语义与历史实现一致）
-        Map<Long, String> contentById = new LinkedHashMap<>();
-        detailById.forEach((id, t) -> contentById.put(id, t.getContent() == null ? "" : t.getContent()));
-        int[] logsUsed = {0};
-        int logTotalBudget = logBudget(reportType);
-        StringBuilder body = new StringBuilder();
-        for (BizTask root : renderRoots) {
-            renderTaskTree(body, root, 0, root.getParentId() != null, renderChildren, logsByTask,
-                    contentById, expandedIds, seqById, logTotalBudget, logsUsed);
+        // ── A5 省略核算（真实数量）：周期内统计 − 周期内已展开 − 层级异常（索引内存识别，零查询）──
+        int expandedDoneInPeriod = 0;
+        int expandedUnfinishedInPeriod = 0;
+        for (BizTask t : metaById.values()) {
+            if (t.getPlanDate() != null && !t.getPlanDate().isBefore(startDate)
+                    && !t.getPlanDate().isAfter(endDate)) {
+                if (t.getStatus() != null && t.getStatus() == 2) {
+                    expandedDoneInPeriod++;
+                } else {
+                    expandedUnfinishedInPeriod++;
+                }
+            }
         }
-        sb.append(body);
-        if (completedDropped[0] > 0) {
-            sb.append("（另有 ").append(completedDropped[0])
+        int omittedDone = done - expandedDoneInPeriod;
+        int omittedUnfinished = (total - done) - expandedUnfinishedInPeriod;
+        int anomalyDone = 0;
+        int anomalyUnfinished = 0;
+        List<BizTask> unreachable = findUnreachablePeriodTasks(index, cancelled);
+        for (BizTask t : unreachable) {
+            if (t.getStatus() != null && t.getStatus() == 2) {
+                anomalyDone++;
+            } else {
+                anomalyUnfinished++;
+            }
+        }
+        int budgetDone = Math.max(0, omittedDone - anomalyDone);
+        int budgetUnfinished = Math.max(0, omittedUnfinished - anomalyUnfinished);
+        metrics.omittedDone = budgetDone;
+        metrics.omittedUnfinished = budgetUnfinished;
+        metrics.unreachable = unreachable.size();
+
+        // ⑤ 跟进记录：只查展开集（分批 IN + 每任务窗口截断，A6）
+        int[] logBatches = {0};
+        Map<Long, List<BizTaskLog>> logsByTask =
+                fetchLogsGroupedByTask(userId, scope, new ArrayList<>(expandedIds), startDate, endDate,
+                        cancelled, logBatches);
+        metrics.logBatches = logBatches[0];
+        long prepMs = (System.nanoTime() - t0) / 1_000_000; // 数据准备 = 统计+结构+遍历+明细+跟进
+
+        // ⑥ 三阶段预算规划与渲染（A6r2：不再整段预渲染 Prompt 再压缩——无全量 StringBuilder、无整串拼接判定）
+        int headerEst = estimateTokens(sb.toString());
+        int tailEst = estimateTokens(tail);
+        int logTotalBudget = logBudget(reportType);
+
+        // 阶段1：分类与成本——逐节点有界临时串测完即弃（不缓存全量候选渲染字符串）；
+        // 先于预算计算执行（它不需要预算），以便按节点数做跨段取整补偿
+        List<NodePlan> plans = planNodes(renderRoots, renderChildren, logsByTask, withContentIds,
+                startDate, endDate, seqById, cancelled);
+        // 正文预算：扣除头部/尾部/说明预留后，补偿分段估算的向上取整浪费——
+        // 浪费上界 ≈ 3 Token/节点，按 预留/4 封顶（保证 slack + 实际说明 ≤ 说明预留，
+        // 总量仍受发送前终检约束）。「恰好容纳」因此不会因取整误差误触发压缩。
+        int bodyBudgetTotal = effectiveBudget - headerEst - tailEst - BODY_RESERVE_TOKENS
+                + Math.min(3 * (plans.size() + 2), BODY_RESERVE_TOKENS / 4);
+        if (bodyBudgetTotal < MIN_INPUT_TOKENS / 4) {
+            // 配置被钳到下限后仍放不下固定开销（理论不可达）：明确业务错误，不输出残缺 Prompt
+            throw new BizException(400, "报告输入预算过小，无法生成本次报告");
+        }
+        long charBudget = Math.min(bodyBudgetTotal * 4L, PROMPT_CHAR_HARD_LIMIT); // 正文字符硬界（独立于 Token 估算）
+
+        // 阶段2：优先级预算分配（关键任务身份预留 → 非关键行 → 容器压缩/叶子省略）；
+        // 详情候选按优先级收集，正文读取后按实际成本分配（A6r3）
+        int[] criticalSkipped = {0};
+        List<NodePlan> detailCandidates = new ArrayList<>();
+        checkCancelled(cancelled);
+        int detailBudgetLeft = allocatePlans(plans, bodyBudgetTotal, criticalSkipped, detailCandidates);
+        // 阶段2.5：跟进跨任务全局公平选择（仅保留项、全局预算、稳定排序、确定性）
+        checkCancelled(cancelled);
+        Map<Long, List<BizTaskLog>> selectedLogs = selectLogsFairly(plans, logsByTask, logTotalBudget);
+        int logsSelected = 0;
+        for (List<BizTaskLog> l : selectedLogs.values()) {
+            logsSelected += l.size();
+        }
+        metrics.logsSelected = logsSelected;
+        // 阶段2.6：候选详情按实际渲染成本分批读取与分配（预算耗尽即停读；装不下降级 LINE）
+        int[] contentBatches = {0};
+        int[] detailOmitted = {0};
+        checkCancelled(cancelled);
+        Map<Long, String> contentById = fetchAndAllocateDetails(userId, scope, detailCandidates,
+                detailBudgetLeft, cancelled, contentBatches, detailOmitted);
+        metrics.detailBatches += contentBatches[0]; // meta + content 合计（真相口径）
+        metrics.detailOmitted = detailOmitted[0];
+        // 阶段3：只渲染决定保留的内容（计划序即前序；字符硬界兜底降级）
+        RenderPass pass = renderDecided(plans, renderChildren, selectedLogs, contentById,
+                seqById, charBudget, cancelled);
+        sb.append(pass.body);
+
+        // A6 压缩/预算说明（计入固定预留；与「另有 N 条」预算省略严格分列）
+        if (pass.compressed[0] > 0) {
+            sb.append("（已压缩 ").append(pass.compressed[0])
+                    .append(" 个仅用于层级展示的已完成祖先，其中间层级从略）\n");
+        }
+        if (pass.inputSkipped[0] > 0) {
+            sb.append("（因输入预算限制，部分任务未完整展示）\n");
+        }
+        if (criticalSkipped[0] > 0) {
+            // 关键任务因预算不足被省略：真实、明确说明（数量来自分配阶段，非虚报）
+            sb.append("（有 ").append(criticalSkipped[0])
+                    .append(" 个重点或进行中任务因输入预算不足未能展示）\n");
+        }
+        if (detailOmitted[0] > 0) {
+            // 详情属可选内容：因实际成本超出剩余预算而省略——只说明详情从简，绝不虚报为任务数量省略
+            sb.append("（部分任务详情因输入预算从简未展开，任务标题与状态均已保留）\n");
+        }
+        // 预算省略：真实精确数量（统计核算 − 层级异常），不再用剪枝分支数冒充省略任务数
+        if (budgetDone > 0) {
+            sb.append("（另有 ").append(budgetDone)
                     .append(" 条已完成任务未逐条展开，仅计入上方统计）\n");
         }
-        if (unfinishedDropped[0] > 0) {
-            sb.append("（另有 ").append(unfinishedDropped[0])
+        if (budgetUnfinished > 0) {
+            sb.append("（另有 ").append(budgetUnfinished)
                     .append(" 条未完成任务超出上限未展开，仅计入上方统计）\n");
         }
+        if (anomalySkipped[0] + pass.renderAnomaly[0] > 0) {
+            sb.append("（检测到任务层级数据异常：存在重复或成环的父子引用，相关分支已终止展开；")
+                    .append("被省略后代的数量无法确定，未计入上方各项计数）\n");
+        }
+        if (!unreachable.isEmpty()) {
+            sb.append("（检测到部分任务存在层级异常，相关任务未能完整展开，生成报告时请勿推测缺失内容。）\n");
+        }
+        sb.append(tail);
 
-        // ⑦ 输出要求：事实边界（防虚构）+ 按类型的结构约束
+        String prompt = sb.toString();
+        // ⑦ 终检：完整输入 Token 预算 + 独立字符硬限制（双重兜底，超限拒绝发送而非截断）
+        int finalEst = estimateTokens(prompt);
+        if (finalEst > effectiveBudget) {
+            log.warn("报告 Prompt 估算 {} token 超出输入预算 {}，已拒绝发送", finalEst, effectiveBudget);
+            throw new BizException(400, "报告输入预算不足，无法安全生成本次报告");
+        }
+        if (prompt.length() > PROMPT_CHAR_HARD_LIMIT) {
+            log.warn("报告 Prompt {} 字符超出硬限制 {}，已拒绝发送", prompt.length(), PROMPT_CHAR_HARD_LIMIT);
+            throw new BizException(400, "报告输入长度超出限制，无法安全生成本次报告");
+        }
+        // A6 可观测性：仅计数/时长，不含 Prompt 全文与业务内容
+        metrics.promptChars = prompt.length();
+        metrics.estTokens = finalEst;
+        metrics.compressed = pass.compressed[0];
+        metrics.inputSkipped = pass.inputSkipped[0];
+        metrics.criticalSkipped = criticalSkipped[0];
+        metrics.prepMs = prepMs;
+        metrics.buildMs = (System.nanoTime() - t0) / 1_000_000 - prepMs;
+        lastPrepMetrics = metrics;
+        log.info("报告数据准备: type={} scope={} stats={} expanded={} omitted={}/{} unreachable={} "
+                        + "compressed={} inputSkipped={} criticalSkipped={} detailOmitted={} logsSelected={} "
+                        + "structBatches={} detailBatches={} logBatches={} "
+                        + "promptChars={} estTokens={}/{} prepMs={} buildMs={}",
+                reportType, scope, total, expandedIds.size(), budgetDone, budgetUnfinished,
+                unreachable.size(), pass.compressed[0], pass.inputSkipped[0], criticalSkipped[0],
+                detailOmitted[0], logsSelected, metrics.structureBatches, metrics.detailBatches,
+                metrics.logBatches, metrics.promptChars, finalEst, effectiveBudget, prepMs, metrics.buildMs);
+        return prompt;
+    }
+
+    /** 一遍渲染的输出与计数（两遍渲染各自独立实例，chosen即最终采用的一遍） */
+    private static final class RenderPass {
+        final StringBuilder body = new StringBuilder();
+        final Set<Long> rendered = new LinkedHashSet<>();
+        final int[] renderAnomaly = {0};
+        final int[] tagSeq = {0};
+        final int[] compressed = {0};
+        final int[] inputSkipped = {0};
+        final int[] logsUsed = {0};
+    }
+
+    /** ⑦ 输出要求：事实边界（防虚构）+ 按类型的结构约束 + 内部编号禁出（先成串以便预算预留） */
+    private String buildOutputRequirements(String reportType) {
+        StringBuilder sb = new StringBuilder();
         sb.append("\n输出要求：报告中的事实、进度与数字必须全部来自上方任务数据与跟进记录，不得虚构或编造。");
         if ("DAILY".equals(reportType)) {
-            // 日报走精简通道：用户明确要求"不要生成的特别多"
             sb.append("日报务必精简：全文不超过 300 字；禁止表格、禁止数据罗列、禁止套话。")
                     .append("结构：开头一句话总结当日进展，然后「今日完成」（每条一行，只写任务标题，")
                     .append("跟进记录里有实际进展的可补一句）、「进行中 / 待办」（只列最重要的 1-3 条）、")
@@ -535,6 +1059,8 @@ public class ReportService {
         } else {
             sb.append("按「概览 / 完成情况 / 问题与延期 / 后续计划」等小节组织，结合跟进记录写清实际进展。");
         }
+        sb.append("任务清单中的 [T#]、[第N层]、[父级:T#] 是层级结构标注，仅用于表达父子关系，")
+                .append("请勿在报告正文中输出这些内部编号。");
         sb.append("直接输出 Markdown 正文，不要额外说明。");
         return sb.toString();
     }
@@ -568,9 +1094,11 @@ public class ReportService {
      * 只取 (id, parentId, status, planDate) 四列——树形结构与游走决策用，明细列不在此读取。
      * 与历史「nodeMap 补拉」同一语义：parentId 指向他人/已删除任务 → 查不到 → 调用方落孤儿根。
      */
-    private Map<Long, BizTask> loadAncestorSkeleton(Long userId, String scope, LocalDate startDate, LocalDate endDate) {
+    private Map<Long, BizTask> loadAncestorSkeleton(Long userId, String scope, LocalDate startDate, LocalDate endDate,
+                                                    int[] batches, BooleanSupplier cancelled) {
         Map<Long, BizTask> skeleton = new LinkedHashMap<>();
         Set<Long> pending = new LinkedHashSet<>();
+        checkCancelled(cancelled);
         List<Map<String, Object>> parentRows = bizTaskMapper.selectMaps(Wrappers.<BizTask>query()
                 .select("DISTINCT parent_id AS pid")
                 .eq("user_id", userId)
@@ -578,6 +1106,7 @@ public class ReportService {
                 .isNotNull("parent_id")
                 .ge("plan_date", startDate)
                 .le("plan_date", endDate));
+        batches[0]++;
         for (Map<String, Object> r : parentRows) {
             Object pid = r.get("pid");
             if (pid instanceof Number n) {
@@ -585,11 +1114,13 @@ public class ReportService {
             }
         }
         for (int round = 0; round < 5 && !pending.isEmpty(); round++) {
+            checkCancelled(cancelled);
             List<BizTask> rows = bizTaskMapper.selectList(Wrappers.<BizTask>lambdaQuery()
                     .select(BizTask::getId, BizTask::getParentId, BizTask::getStatus, BizTask::getPlanDate)
                     .in(BizTask::getId, pending)
                     .eq(BizTask::getUserId, userId)
                     .eq(BizTask::getTaskScope, scope));
+            batches[0]++;
             if (rows == null || rows.isEmpty()) {
                 break;
             }
@@ -606,325 +1137,854 @@ public class ReportService {
     }
 
     /**
-     * 报告周期内、属于范围内任务的跟进记录（一次查询 LIMIT 200 兜底，按 taskId 分组）。
-     * 归属限制：taskId 来自当前用户任务 + 补拉祖先，查询仍必须带 userId（纵深防御，防跨用户混入）。
+     * A6 批量结构索引：周期内任务 (id,parent_id,status,plan_date) 按 id keyset 分页载入
+     * （≤{@value NODE_PAGE_SIZE} 行/页，仅结构字段、不含正文/详情）∪ 祖先骨架，一次构建：
+     * id→轻量节点、parent→按 (planDate,id) 稳定排序的子级、根列表（父不在节点集）。
+     * 决策遍历/容器判定/不可达识别/省略核算全部复用本索引——查询次数只随分页批次增长，
+     * 与任务层级、展开节点数量无关（消除逐展开节点查子级的 N+1）。
+     * 限定 user+范围+日期，行数受 {@value STRUCTURE_MAX_ROWS} 保护，超限按业务错误明确提示。
      */
-    private Map<Long, List<BizTaskLog>> fetchLogsGroupedByTask(Long userId, String scope, List<Long> taskIds, LocalDate start, LocalDate end) {
+    private StructureIndex loadStructureIndex(Long userId, String scope, LocalDate startDate, LocalDate endDate,
+                                              Map<Long, BizTask> skeleton, BooleanSupplier cancelled, int[] batches) {
+        Map<Long, BizTask> nodeById = new HashMap<>();
+        Set<Long> periodIds = new LinkedHashSet<>();
+        long cursorId = 0L;
+        while (true) {
+            checkCancelled(cancelled);
+            List<BizTask> rows = bizTaskMapper.selectList(Wrappers.<BizTask>lambdaQuery()
+                    .select(BizTask::getId, BizTask::getParentId, BizTask::getStatus, BizTask::getPlanDate)
+                    .eq(BizTask::getUserId, userId)
+                    .eq(BizTask::getTaskScope, scope)
+                    .ge(BizTask::getPlanDate, startDate)
+                    .le(BizTask::getPlanDate, endDate)
+                    .gt(BizTask::getId, cursorId)
+                    .orderByAsc(BizTask::getId)
+                    .last("LIMIT " + NODE_PAGE_SIZE));
+            batches[0]++;
+            if (rows.isEmpty()) {
+                break;
+            }
+            for (BizTask r : rows) {
+                if (periodIds.size() >= STRUCTURE_MAX_ROWS) {
+                    // 资源保护：不静默截断——超限给可理解的业务错误（不暴露 SQL/内部细节）
+                    throw new BizException(400, "报告周期内任务过多，暂无法生成报告，请缩小日期范围后重试");
+                }
+                nodeById.put(r.getId(), r);
+                periodIds.add(r.getId());
+                cursorId = r.getId();
+            }
+            if (rows.size() < NODE_PAGE_SIZE) {
+                break;
+            }
+        }
+        // 周期外祖先并入（结构四列与骨架一致；周期行优先，putIfAbsent 不覆盖）
+        for (BizTask s : skeleton.values()) {
+            if (s.getId() != null) {
+                nodeById.putIfAbsent(s.getId(), s);
+            }
+        }
+        // 子级索引 + 根列表：与原根/子游标分页的行集、排序语义一致（节点集内、(planDate,id) 稳定序）
+        Map<Long, List<BizTask>> children = new HashMap<>();
+        List<BizTask> roots = new ArrayList<>();
+        for (BizTask n : nodeById.values()) {
+            Long pid = n.getParentId();
+            if (pid == null || !nodeById.containsKey(pid)) {
+                roots.add(n);
+            } else {
+                children.computeIfAbsent(pid, k -> new ArrayList<>()).add(n);
+            }
+        }
+        roots.sort(BY_PLAN_ID);
+        children.values().forEach(list -> list.sort(BY_PLAN_ID));
+        return new StructureIndex(nodeById, children, roots, periodIds);
+    }
+
+    /** A6 轻量结构索引（内存；不含正文/详情/跟进） */
+    private static final class StructureIndex {
+        final Map<Long, BizTask> nodeById;
+        final Map<Long, List<BizTask>> children;
+        final List<BizTask> roots;
+        final Set<Long> periodIds;
+
+        StructureIndex(Map<Long, BizTask> nodeById, Map<Long, List<BizTask>> children,
+                       List<BizTask> roots, Set<Long> periodIds) {
+            this.nodeById = nodeById;
+            this.children = children;
+            this.roots = roots;
+            this.periodIds = periodIds;
+        }
+    }
+
+    /**
+     * 报告周期内、属于范围内任务的跟进记录（A6 分批）：任务 id 去重后按 {@value LOG_BATCH_SIZE}
+     * 分批 IN，每批用窗口函数按任务截断最近 {@value LOGS_PER_TASK} 条——单个高产任务不再挤占
+     * 其他任务的跟进（公平性），行数上界 = 任务数 × 单任务上限；user + 范围子查询 + 日期三重
+     * 隔离保留。多批合并后按 (createTime 降序, id 降序) 稳定排序（同时间戳顺序确定）；
+     * 报告跟进总量预算仍在渲染时按全局扣减——分批 LIMIT 从不累加突破预算。
+     * 归属限制：taskId 来自当前用户任务 + 补拉祖先，查询仍带 userId（纵深防御）。
+     */
+    private Map<Long, List<BizTaskLog>> fetchLogsGroupedByTask(Long userId, String scope, List<Long> taskIds,
+                                                               LocalDate start, LocalDate end,
+                                                               BooleanSupplier cancelled, int[] batches) {
         if (taskIds.isEmpty()) {
             return Map.of();
         }
-        List<BizTaskLog> logs = bizTaskLogMapper.selectList(Wrappers.<BizTaskLog>lambdaQuery()
-                .eq(BizTaskLog::getUserId, userId)
-                // 纵深防御：跟进记录再按范围核对所属任务，防止个人任务跟进混入工作报告
-                .apply("task_id IN (SELECT id FROM biz_task WHERE user_id = {0} AND task_scope = {1})",
-                        userId, scope)
-                .in(BizTaskLog::getTaskId, taskIds)
-                .ge(BizTaskLog::getCreateTime, start.atStartOfDay())
-                .lt(BizTaskLog::getCreateTime, end.plusDays(1).atStartOfDay())
-                .orderByDesc(BizTaskLog::getCreateTime)
-                .last("LIMIT 200"));
+        List<Long> ids = new ArrayList<>(new LinkedHashSet<>(taskIds)); // 去重，防重复行
+        LocalDateTime from = start.atStartOfDay();
+        LocalDateTime to = end.plusDays(1).atStartOfDay();
         Map<Long, List<BizTaskLog>> grouped = new LinkedHashMap<>();
-        for (BizTaskLog l : logs) {
-            if (l.getTaskId() != null && l.getContent() != null && !l.getContent().isBlank()) {
-                grouped.computeIfAbsent(l.getTaskId(), k -> new ArrayList<>()).add(l);
+        for (int i = 0; i < ids.size(); i += LOG_BATCH_SIZE) {
+            checkCancelled(cancelled);
+            List<Long> batch = ids.subList(i, Math.min(i + LOG_BATCH_SIZE, ids.size()));
+            List<BizTaskLog> rows = bizTaskLogMapper.selectLatestPerTask(
+                    userId, scope, from, to, batch, LOGS_PER_TASK);
+            batches[0]++;
+            for (BizTaskLog l : rows) {
+                // A6r3：Java 层防御性过滤与 SQL REGEXP '[^[:space:]]'（ICU White_Space）同口径——
+                // SQL 已在窗口排名前剔除空白，这里兜底保证两层判断一致（含空格/换行/制表/NBSP/全角空格的纯空白一律剔除）
+                if (l.getTaskId() != null && hasVisibleContent(l.getContent())) {
+                    grouped.computeIfAbsent(l.getTaskId(), k -> new ArrayList<>()).add(l);
+                }
             }
         }
+        grouped.values().forEach(list -> list.sort(LOG_TIME_DESC));
         return grouped;
     }
 
     /**
-     * 决策遍历（游标分批加载子级，不渲染）：按既有预算规则确定「展开任务集」。
+     * 是否含可见业务内容（A6r3）：含至少一个非 Unicode White_Space 码点。
+     * 与 SQL 层 {@code REGEXP '[^[:space:]]'} 逐码点对齐——覆盖 NULL/空串、普通空格、
+     * 制表符、换行、CR/LF 组合、NBSP（ ）、全角空格（　）及 Unicode White_Space 全集；
+     * 有效记录内部夹杂空白不受影响（只要有一个可见字符即保留）。
+     */
+    static boolean hasVisibleContent(String content) {
+        if (content == null || content.isEmpty()) {
+            return false;
+        }
+        return content.codePoints().anyMatch(cp -> !isUnicodeWhitespace(cp));
+    }
+
+    /** Unicode White_Space 属性全集（与 ICU [:space:] 一致） */
+    private static boolean isUnicodeWhitespace(int cp) {
+        return cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D // \t \n \v \f \r
+                || cp == 0x20            // space
+                || cp == 0x85            // NEL
+                || cp == 0xA0            // NBSP
+                || cp == 0x1680          // Ogham space mark
+                || (cp >= 0x2000 && cp <= 0x200A) // 四 em 空格族
+                || cp == 0x2028 || cp == 0x2029  // 行/段分隔符
+                || cp == 0x202F || cp == 0x205F || cp == 0x3000; // 窄 NBSP / 全角空格
+    }
+
+    /**
+     * 决策遍历（A6：在批量结构索引上内存迭代，不发查询）：按既有预算规则确定「展开任务集」。
      * <p>预算规则与历史实现逐条一致：
      * <ul>
      *   <li>已完成且整棵子树无未完成任务 → 受「已完成预算」控制，超出只计数不展开；</li>
      *   <li>已完成但子树里有未完成任务（{@code containerIds}）→ 仍展开（层级容器，不占预算）；</li>
      *   <li>未完成任务 → 受 {@value UNFINISHED_CAP} 上限保护。</li>
      * </ul>
-     * 被剪枝节点整棵子树不再访问（不展开、不计数）——子级经 {@link NodePager} 游标分批读取，
-     * 剪枝子树一行不读。计数走 int[]（递归内共享），depth 硬上限防御异常数据成环。
+     * 被剪枝节点整棵子树不再访问（不展开、不计数）——子级来自 {@link StructureIndex}
+     * （已按 (planDate,id) 稳定排序），零逐节点查询；剪枝子树的详情/跟进也一行不读。
+     *
+     * <p><b>深度无关 + 防环（A5/A6）</b>：显式栈迭代前序，无 depth 上限；每个任务 id 经
+     * {@code visited} 只处理一次（自环/祖先环/重复节点即终止，计数进 {@code anomalySkipped}）；
+     * 栈帧在堆上，任意深度不栈溢出；每节点检查取消信号。
      */
-    private void planTaskTree(Long userId, String scope, BizTask node, int depth,
-                              LocalDate startDate, LocalDate endDate,
-                              Set<Long> skeletonIds, Set<Long> nullDateParents, Set<Long> containerIds,
-                              int completedBudget, int[] seq,
+    private void planTaskTree(StructureIndex index, BizTask rootNode, int depth,
+                              Set<Long> containerIds, int completedBudget, int[] seq,
                               int[] completedUsed, int[] unfinishedUsed,
                               int[] completedDropped, int[] unfinishedDropped,
-                              Set<Long> expandedIds, Map<Long, Integer> seqById) {
-        if (depth > 6) {
-            return; // 防御：parentId 异常成环时终止递归
-        }
-        int status = node.getStatus() == null ? 0 : node.getStatus();
-        boolean finished = status == 2;
-
-        if (finished) {
-            if (!containerIds.contains(node.getId())) {
-                // 纯完成子树：受预算控制
-                if (completedUsed[0] >= completedBudget) {
-                    completedDropped[0]++;
-                    return;
+                              Set<Long> expandedIds, Map<Long, Integer> seqById,
+                              Set<Long> visited, int[] anomalySkipped, BooleanSupplier cancelled) {
+        Deque<PlanFrame> stack = new ArrayDeque<>();
+        stack.push(new PlanFrame(rootNode, depth));
+        while (!stack.isEmpty()) {
+            checkCancelled(cancelled);
+            PlanFrame frame = stack.peek();
+            if (!frame.entered) {
+                frame.entered = true;
+                BizTask node = frame.node;
+                if (!visited.add(node.getId())) {
+                    anomalySkipped[0]++; // 重复到达 = 异常图（自环/祖先环/重复节点）：终止该分支
+                    stack.pop();
+                    continue;
                 }
-                completedUsed[0]++;
-            }
-        } else {
-            if (unfinishedUsed[0] >= UNFINISHED_CAP) {
-                unfinishedDropped[0]++;
-                return;
-            }
-            unfinishedUsed[0]++;
-        }
+                int status = node.getStatus() == null ? 0 : node.getStatus();
+                boolean finished = status == 2;
 
-        if (depth == 0) {
-            seqById.put(node.getId(), seq[0]++);
-        }
-        expandedIds.add(node.getId());
+                if (finished) {
+                    if (!containerIds.contains(node.getId())) {
+                        // 纯完成子树：受预算控制
+                        if (completedUsed[0] >= completedBudget) {
+                            completedDropped[0]++;
+                            stack.pop();
+                            continue;
+                        }
+                        completedUsed[0]++;
+                    }
+                } else {
+                    if (unfinishedUsed[0] >= UNFINISHED_CAP) {
+                        unfinishedDropped[0]++;
+                        stack.pop();
+                        continue;
+                    }
+                    unfinishedUsed[0]++;
+                }
 
-        // 子级游标分批遍历（仅展开节点触发；剪枝子树不读取）
-        NodePager pager = new NodePager(userId, scope, node.getId(), startDate, endDate, skeletonIds,
-                !nullDateParents.contains(node.getId()));
-        while (true) {
-            List<BizTask> page = pager.nextPage();
-            if (page.isEmpty()) {
-                break;
+                if (frame.depth == 0) {
+                    seqById.put(node.getId(), seq[0]++);
+                }
+                expandedIds.add(node.getId());
             }
-            for (BizTask child : page) {
-                planTaskTree(userId, scope, child, depth + 1, startDate, endDate, skeletonIds,
-                        nullDateParents, containerIds, completedBudget, seq, completedUsed, unfinishedUsed,
-                        completedDropped, unfinishedDropped, expandedIds, seqById);
+            // 子级按帧内下标推进（索引已排序 = 原游标分页顺序；不发查询、不整列暂存页面）
+            List<BizTask> kids = index.children.getOrDefault(frame.node.getId(), List.of());
+            if (frame.childIdx >= kids.size()) {
+                stack.pop();
+                continue;
             }
+            stack.push(new PlanFrame(kids.get(frame.childIdx++), frame.depth + 1));
         }
     }
 
-    /** 展开集明细行（标题/正文/优先级/进度/工时/重点等渲染列）：只按决策遍历实际展开的任务读取 */
-    private Map<Long, BizTask> fetchDetailRows(Long userId, String scope, Set<Long> expandedIds) {
-        if (expandedIds.isEmpty()) {
-            return Map.of();
+    private final class PlanFrame {
+        final BizTask node;
+        final int depth;
+        boolean entered;
+        int childIdx;
+
+        PlanFrame(BizTask node, int depth) {
+            this.node = node;
+            this.depth = depth;
         }
-        List<BizTask> rows = bizTaskMapper.selectList(Wrappers.<BizTask>lambdaQuery()
-                .select(BizTask::getId, BizTask::getParentId, BizTask::getTitle, BizTask::getStatus,
-                        BizTask::getPriority, BizTask::getProgress, BizTask::getPlanDate,
-                        BizTask::getActualHours, BizTask::getIsKey, BizTask::getContent)
-                .eq(BizTask::getUserId, userId)
-                .eq(BizTask::getTaskScope, scope)
-                .in(BizTask::getId, expandedIds));
-        Map<Long, BizTask> byId = new LinkedHashMap<>();
-        for (BizTask t : rows) {
-            byId.put(t.getId(), t);
+    }
+
+    /** 展开元数据结果：结构/展示列 + 「是否有正文」集合（正文本身后置按需读取） */
+    private static final class MetaRows {
+        final Map<Long, BizTask> byId;
+        final Set<Long> withContent;
+
+        MetaRows(Map<Long, BizTask> byId, Set<Long> withContent) {
+            this.byId = byId;
+            this.withContent = withContent;
         }
-        return byId;
     }
 
     /**
-     * 容器判定集：节点集内未完成任务的全部祖先 id ——「完成节点含未完成后代 → 恒展开（不占预算）」。
-     * 与历史 {@code hasUnfinishedInSubtree} 递归同一语义，但沿父链上溯即可，无需展开子树。
+     * 展开元数据（A6r2）：结构与展示列 + has_content 标志（不含正文本身）——
+     * 「是否有正文」用于分配阶段精确计费（无正文节点不占详情额度、也不会被授予正文读取），
+     * 正文由 {@link #fetchContentRows} 只对保留项读取，被压缩/省略节点零正文读取。
+     * 分批 IN（{@value DETAIL_BATCH_SIZE}）、每批 user+范围隔离、id 去重、空集不查、批间检查取消。
      */
-    private Set<Long> loadContainerIds(Long userId, String scope, LocalDate startDate, LocalDate endDate,
-                                       Map<Long, BizTask> skeleton) {
+    private MetaRows fetchExpandedMeta(Long userId, String scope, Set<Long> expandedIds,
+                                       BooleanSupplier cancelled, int[] batches) {
+        if (expandedIds.isEmpty()) {
+            return new MetaRows(Map.of(), Set.of());
+        }
+        List<Long> ids = new ArrayList<>(new LinkedHashSet<>(expandedIds));
+        Map<Long, BizTask> byId = new LinkedHashMap<>();
+        Set<Long> withContent = new HashSet<>();
+        for (int i = 0; i < ids.size(); i += DETAIL_BATCH_SIZE) {
+            checkCancelled(cancelled);
+            List<Long> batch = ids.subList(i, Math.min(i + DETAIL_BATCH_SIZE, ids.size()));
+            List<Map<String, Object>> rows = bizTaskMapper.selectMaps(Wrappers.<BizTask>query()
+                    .select("id", "parent_id", "title", "status", "progress", "priority",
+                            "plan_date", "actual_hours", "is_key + 0 AS is_key",
+                            "(content IS NOT NULL AND content <> '') AS has_content")
+                    .eq("user_id", userId)
+                    .eq("task_scope", scope)
+                    .in("id", batch));
+            batches[0]++;
+            for (Map<String, Object> r : rows) {
+                BizTask t = metaFromRow(r);
+                byId.put(t.getId(), t);
+                if (Boolean.TRUE.equals(r.get("has_content"))
+                        || (r.get("has_content") instanceof Number n && n.intValue() != 0)) {
+                    withContent.add(t.getId());
+                }
+            }
+        }
+        return new MetaRows(byId, withContent);
+    }
+
+    /** selectMaps 行 → 轻量 BizTask（仅结构/展示列；MySQL 类型按驱动返回值归一） */
+    private static BizTask metaFromRow(Map<String, Object> r) {
+        BizTask t = new BizTask();
+        t.setId(((Number) r.get("id")).longValue());
+        Object pid = r.get("parent_id");
+        if (pid instanceof Number n) {
+            t.setParentId(n.longValue());
+        }
+        t.setTitle((String) r.get("title"));
+        Object st = r.get("status");
+        if (st instanceof Number n) {
+            t.setStatus(n.intValue());
+        }
+        Object pr = r.get("progress");
+        if (pr instanceof Number n) {
+            t.setProgress(n.intValue());
+        }
+        Object pri = r.get("priority");
+        if (pri instanceof Number n) {
+            t.setPriority(n.intValue());
+        }
+        Object pd = r.get("plan_date");
+        if (pd instanceof java.sql.Date d) {
+            t.setPlanDate(d.toLocalDate());
+        } else if (pd instanceof java.time.LocalDate ld) {
+            t.setPlanDate(ld);
+        }
+        Object ah = r.get("actual_hours");
+        if (ah instanceof java.math.BigDecimal bd) {
+            t.setActualHours(bd);
+        }
+        Object ik = r.get("is_key");
+        if (ik instanceof Number n) {
+            t.setIsKey(n.intValue());
+        } else if (ik instanceof Boolean b) {
+            t.setIsKey(b ? 1 : 0);
+        }
+        return t;
+    }
+
+    /** 保留项正文：分批 IN 只读 id+content——低优先级祖先与被省略节点不读正文 */
+    private Map<Long, String> fetchContentRows(Long userId, String scope, Collection<Long> fullIds,
+                                               BooleanSupplier cancelled, int[] batches) {
+        if (fullIds.isEmpty()) {
+            return Map.of();
+        }
+        List<Long> ids = new ArrayList<>(new LinkedHashSet<>(fullIds));
+        Map<Long, String> content = new LinkedHashMap<>();
+        for (int i = 0; i < ids.size(); i += DETAIL_BATCH_SIZE) {
+            checkCancelled(cancelled);
+            List<Long> batch = ids.subList(i, Math.min(i + DETAIL_BATCH_SIZE, ids.size()));
+            List<BizTask> rows = bizTaskMapper.selectList(Wrappers.<BizTask>lambdaQuery()
+                    .select(BizTask::getId, BizTask::getContent)
+                    .eq(BizTask::getUserId, userId)
+                    .eq(BizTask::getTaskScope, scope)
+                    .in(BizTask::getId, batch));
+            batches[0]++;
+            for (BizTask t : rows) {
+                content.put(t.getId(), t.getContent() == null ? "" : t.getContent());
+            }
+        }
+        return content;
+    }
+
+    /**
+     * A6 容器判定（内存，零查询）：节点集内未完成任务的全部祖先 id ——
+     * 「完成节点含未完成后代 → 恒展开（不占预算）」。种子与上溯全部在 {@link StructureIndex}
+     * 上完成（集合去重自然终止，无固定轮次上限）；集外父级从不被遍历渲染，不入集也不补查。
+     * 语义与原「周期内未完成父 + 骨架未完成父」两路种子一致：索引 = 周期 ∪ 骨架。
+     */
+    private Set<Long> computeContainerIds(StructureIndex index, BooleanSupplier cancelled) {
+        checkCancelled(cancelled);
         Set<Long> containers = new LinkedHashSet<>();
-        Set<Long> pending = new LinkedHashSet<>();
-        // 种子：节点集内未完成任务的父 id——周期内直接查，骨架中的未完成行内存过滤
-        List<Map<String, Object>> seedRows = bizTaskMapper.selectMaps(Wrappers.<BizTask>query()
-                .select("DISTINCT parent_id AS pid")
-                .eq("user_id", userId)
-                .eq("task_scope", scope)
-                .isNotNull("parent_id")
-                .ne("status", 2)
-                .ge("plan_date", startDate)
-                .le("plan_date", endDate));
-        for (Map<String, Object> r : seedRows) {
-            Object pid = r.get("pid");
-            if (pid instanceof Number n) {
-                pending.add(n.longValue());
+        Deque<Long> pending = new ArrayDeque<>();
+        for (BizTask n : index.nodeById.values()) {
+            if (n.getStatus() != null && n.getStatus() != 2 && n.getParentId() != null
+                    && index.nodeById.containsKey(n.getParentId())) {
+                pending.add(n.getParentId());
             }
         }
-        for (BizTask t : skeleton.values()) {
-            if (t.getStatus() != null && t.getStatus() != 2 && t.getParentId() != null) {
-                pending.add(t.getParentId());
+        while (!pending.isEmpty()) {
+            Long id = pending.poll();
+            if (id == null || !containers.add(id)) {
+                continue; // 每个 id 至多处理一次：自然终止
             }
-        }
-        for (int round = 0; round < 10 && !pending.isEmpty(); round++) {
-            Set<Long> needRows = new LinkedHashSet<>(); // 不在骨架中的链条段（周期内节点）→ 批量补查
-            Set<Long> next = new LinkedHashSet<>();
-            for (Long id : pending) {
-                if (id == null || !containers.add(id)) {
-                    continue;
-                }
-                BizTask skelRow = skeleton.get(id);
-                if (skelRow != null) {
-                    if (skelRow.getParentId() != null && !containers.contains(skelRow.getParentId())) {
-                        next.add(skelRow.getParentId());
-                    }
-                } else {
-                    needRows.add(id);
-                }
+            BizTask node = index.nodeById.get(id);
+            if (node != null && node.getParentId() != null
+                    && index.nodeById.containsKey(node.getParentId())
+                    && !containers.contains(node.getParentId())) {
+                pending.add(node.getParentId());
             }
-            if (!needRows.isEmpty()) {
-                List<BizTask> rows = bizTaskMapper.selectList(Wrappers.<BizTask>lambdaQuery()
-                        .select(BizTask::getId, BizTask::getParentId)
-                        .in(BizTask::getId, needRows)
-                        .eq(BizTask::getUserId, userId)
-                        .eq(BizTask::getTaskScope, scope));
-                for (BizTask t : rows) {
-                    if (t.getParentId() != null && !containers.contains(t.getParentId())) {
-                        next.add(t.getParentId());
-                    }
-                }
-            }
-            pending = next;
         }
         return containers;
     }
 
+    /**
+     * A6 不可达识别（内存，零查询）：周期内「无法从根到达」的任务——自环、两两/多节点互引成环、
+     * 指向环，以及父链永远走不到「父级不在节点集内」入口的异常任务。
+     *
+     * <p>复用批量结构索引（不再单独分页扫描）：根列表为入口，BFS 子级索引求可达集，
+     * 周期内任务（{@code periodIds}）与可达集的差集即异常。与预算裁剪严格区分：
+     * 结构可达但被预算剪掉的任务在可达集中，不会被算成异常；日期过滤/骨架/用户与范围
+     * 隔离的任务不在周期集合里，也不会被误判。
+     */
+    private List<BizTask> findUnreachablePeriodTasks(StructureIndex index, BooleanSupplier cancelled) {
+        Set<Long> reachable = new HashSet<>();
+        Deque<Long> queue = new ArrayDeque<>();
+        for (BizTask root : index.roots) {
+            if (reachable.add(root.getId())) {
+                queue.add(root.getId());
+            }
+        }
+        while (!queue.isEmpty()) {
+            checkCancelled(cancelled);
+            Long id = queue.poll();
+            for (BizTask child : index.children.getOrDefault(id, List.of())) {
+                if (reachable.add(child.getId())) {
+                    queue.add(child.getId());
+                }
+            }
+        }
+        List<BizTask> unreachable = new ArrayList<>();
+        for (Long id : index.periodIds) {
+            if (!reachable.contains(id)) {
+                BizTask n = index.nodeById.get(id);
+                BizTask t = new BizTask();
+                t.setId(id);
+                t.setParentId(n == null ? null : n.getParentId());
+                t.setStatus(n == null ? 0 : n.getStatus());
+                unreachable.add(t);
+            }
+        }
+        return unreachable;
+    }
+
     /** 节点游标分页批大小：根/子节点单次查询的行数上限 */
     private static final int NODE_PAGE_SIZE = 500;
+    /** 阶段1 节点计划：分类与成本（临时字符串测完即弃，不缓存完整渲染串） */
+    private static final class NodePlan {
+        final BizTask node;
+        final int depth;
+        final boolean orphanRoot;
+        final boolean critical;    // 未完成 | 重点 | 带跟进（II.3 优先级因子）
+        final boolean hasChildren; // 真实容器判定（III：叶子不得计为祖先压缩）
+        final boolean inPeriod;
+        final boolean hasContent;  // 是否有正文（决定详情额度与正文读取）
+        final int lineTok;
+        final int lineChars;
+        final int logsTok;         // 全部候选跟进成本上界（全局选择后 ≤ 该值）
+        String decision;           // FULL | LINE | COMPRESS | SKIP
 
-    /**
-     * 节点游标分页器：稳定排序 (plan_date, id)、plan_date 为空的行排最后（与历史 nullsLast 语义一致）。
-     * 两段式 keyset 游标——非空段按 (plan_date, id) 推进、空值段按 id 接续；每页 ≤ {@value NODE_PAGE_SIZE} 行，
-     * 一次绝不返回全部节点，也不逐行查询。骨架内存信息证明无空值行的分页跳过空值段（无空探测）。
-     *
-     * <p>范围过滤（报告周期 ∪ 祖先骨架）全部下推 SQL——不再读取范围外的历史子任务。
-     * {@code parentId == null} = 根节点分页（父级不在节点集内，含周期外祖先的树顶）；
-     * 否则为该父任务的子节点分页（仅展开节点触发）。
-     */
-    private final class NodePager {
-        private final Long userId;
-        private final String scope;
-        private final Long parentId;
-        private final LocalDate startDate;
-        private final LocalDate endDate;
-        private final Set<Long> skeletonIds;
-        private final boolean skipNullPhase;
-        private boolean nullPhase;
-        private LocalDate cursorDate;
-        private Long cursorId;
-        private boolean exhausted;
-
-        NodePager(Long userId, String scope, Long parentId, LocalDate startDate, LocalDate endDate,
-                  Set<Long> skeletonIds, boolean skipNullPhase) {
-            this.userId = userId;
-            this.scope = scope;
-            this.parentId = parentId;
-            this.startDate = startDate;
-            this.endDate = endDate;
-            this.skeletonIds = skeletonIds;
-            this.skipNullPhase = skipNullPhase;
+        NodePlan(BizTask node, int depth, boolean orphanRoot, boolean critical,
+                 boolean hasChildren, boolean inPeriod, boolean hasContent,
+                 int lineTok, int lineChars, int logsTok) {
+            this.node = node;
+            this.depth = depth;
+            this.orphanRoot = orphanRoot;
+            this.critical = critical;
+            this.hasChildren = hasChildren;
+            this.inPeriod = inPeriod;
+            this.hasContent = hasContent;
+            this.lineTok = lineTok;
+            this.lineChars = lineChars;
+            this.logsTok = logsTok;
         }
+    }
 
-        /** 下一页（空列表 = 已到末尾）；每次查询最多 {@value NODE_PAGE_SIZE} 行 */
-        List<BizTask> nextPage() {
-            while (!exhausted) {
-                LambdaQueryWrapper<BizTask> w = Wrappers.<BizTask>lambdaQuery()
-                        .select(BizTask::getId, BizTask::getParentId, BizTask::getStatus, BizTask::getPlanDate)
-                        .eq(BizTask::getUserId, userId)
-                        .eq(BizTask::getTaskScope, scope);
-                // 范围下推：报告周期 ∪ 祖先骨架（不读范围外历史子任务）
-                if (skeletonIds.isEmpty()) {
-                    w.between(BizTask::getPlanDate, startDate, endDate);
-                } else {
-                    w.and(x -> x.between(BizTask::getPlanDate, startDate, endDate)
-                            .or().in(BizTask::getId, skeletonIds));
-                }
-                if (parentId == null) {
-                    // 根 = 父级不在节点集（周期内 ∪ 骨架）内
-                    String skelIn = skeletonIds.isEmpty() ? ""
-                            : " OR p.id IN (" + skeletonIds.stream().map(String::valueOf)
-                                    .collect(Collectors.joining(",")) + ")";
-                    w.apply("(biz_task.parent_id IS NULL OR NOT EXISTS (SELECT 1 FROM biz_task p"
-                                    + " WHERE p.id = biz_task.parent_id AND p.user_id = {0}"
-                                    + " AND p.task_scope = {3}"
-                                    + " AND (p.plan_date BETWEEN {1} AND {2}" + skelIn + ")))",
-                            userId, startDate, endDate, scope);
-                } else {
-                    w.eq(BizTask::getParentId, parentId);
-                }
-                if (!nullPhase) {
-                    // 非空段：keyset 游标 (plan_date, id)——索引友好
-                    w.isNotNull(BizTask::getPlanDate);
-                    if (cursorDate != null) {
-                        w.apply("(biz_task.plan_date > {0} OR (biz_task.plan_date = {0} AND biz_task.id > {1}))",
-                                cursorDate, cursorId);
-                    }
-                    w.last("ORDER BY biz_task.plan_date ASC, biz_task.id ASC LIMIT " + NODE_PAGE_SIZE);
-                } else {
-                    // 空值段：plan_date IS NULL 的行按 id 接续（排最后）
-                    w.isNull(BizTask::getPlanDate);
-                    if (cursorId != null) {
-                        w.gt(BizTask::getId, cursorId);
-                    }
-                    w.last("ORDER BY biz_task.id ASC LIMIT " + NODE_PAGE_SIZE);
-                }
-                List<BizTask> rows = bizTaskMapper.selectList(w);
-                if (rows.size() >= NODE_PAGE_SIZE) {
-                    BizTask last = rows.get(rows.size() - 1);
-                    cursorDate = nullPhase ? null : last.getPlanDate();
-                    cursorId = last.getId();
-                    return rows;
-                }
-                // 短页 = 当前段到尾
-                if (!nullPhase && !skipNullPhase) {
-                    nullPhase = true;
-                    cursorDate = null;
-                    cursorId = null;
-                    if (!rows.isEmpty()) {
-                        return rows; // 非空段尾页交付后，下一次调用进入空值段
-                    }
-                    continue; // 空页直接探空值段
-                }
-                exhausted = true;
-                return rows;
-            }
-            return List.of();
+    /** 阶段1 遍历帧（计划序 = 渲染前序） */
+    private static final class VisitFrame {
+        final BizTask node;
+        final int depth;
+        final boolean orphanRoot;
+
+        VisitFrame(BizTask node, int depth, boolean orphanRoot) {
+            this.node = node;
+            this.depth = depth;
+            this.orphanRoot = orphanRoot;
         }
     }
 
     /**
-     * 渲染遍历（在决策遍历之后执行）：只渲染展开集内的节点，任务预算不再扣减（决策遍历已消费）；
-     * 跟进记录预算在渲染时扣减（与原单遍行为一致）。被丢弃节点整棵子树不渲染（与原 early-return 一致）。
+     * 阶段1：渲染前序遍历展开树，为每个节点构造<b>有界</b>临时串测成本后即弃——
+     * 不缓存全量候选渲染字符串（V.4），单节点串受字段截断约束（V.5）。
+     * 计划序与渲染写入序同为前序：标签直接用真实序号（无压缩时与渲染逐字一致，
+     * 有压缩时渲染标签只会更短），成本估计与实际输出一致、不虚计。
      */
-    private void renderTaskTree(StringBuilder out, BizTask node, int depth, boolean orphanRoot,
-                                Map<Long, List<BizTask>> childrenMap, Map<Long, List<BizTaskLog>> logsByTask,
-                                Map<Long, String> contentById, Set<Long> expandedIds,
-                                Map<Long, Integer> seqById, int logTotalBudget, int[] logsUsed) {
-        if (depth > 6) {
-            return; // 防御：与决策遍历同款终止条件
+    private List<NodePlan> planNodes(List<BizTask> roots, Map<Long, List<BizTask>> children,
+                                     Map<Long, List<BizTaskLog>> logsByTask,
+                                     Set<Long> withContentIds,
+                                     LocalDate startDate, LocalDate endDate,
+                                     Map<Long, Integer> seqById, BooleanSupplier cancelled) {
+        List<NodePlan> plans = new ArrayList<>();
+        Map<Long, String> tagById = new HashMap<>(); // 父标签在前序中先于子分配
+        Deque<VisitFrame> stack = new ArrayDeque<>();
+        for (int i = roots.size() - 1; i >= 0; i--) {
+            BizTask r = roots.get(i);
+            stack.push(new VisitFrame(r, 0, r.getParentId() != null));
         }
-        if (!expandedIds.contains(node.getId())) {
-            return; // 决策遍历已丢弃（丢弃计数在决策遍历完成）：子树整体不渲染
-        }
-
-        // 任务行：顶层带序号（序号在决策遍历已分配），子任务按层级缩进
-        String bullet = depth == 0 ? (seqById.getOrDefault(node.getId(), 0) + 1) + ". "
-                : (depth == 1 ? "  - " : "    · ");
-        out.append(bullet).append(taskLine(node, depth, orphanRoot)).append('\n');
-
-        String desc = clip(contentById.get(node.getId()), 60);
-        if (!desc.isEmpty()) {
-            out.append("  ".repeat(depth)).append("  详情：").append(desc).append('\n');
-        }
-
-        // 跟进记录：紧跟任务行，受单任务条数与总预算限制
-        List<BizTaskLog> logs = logsByTask.get(node.getId());
-        if (logs != null && logsUsed[0] < logTotalBudget) {
-            int emitted = 0;
-            for (BizTaskLog l : logs) {
-                if (emitted >= LOGS_PER_TASK || logsUsed[0] >= logTotalBudget) {
-                    break;
-                }
-                out.append("  ".repeat(depth)).append("  · 跟进(").append(logTypeLabel(l.getLogType()))
-                        .append(")：").append(clip(l.getContent(), 40));
-                if (l.getCreateTime() != null) {
-                    out.append("（").append(l.getCreateTime().format(LOG_DATE)).append("）");
-                }
-                out.append('\n');
-                emitted++;
-                logsUsed[0]++;
+        while (!stack.isEmpty()) {
+            checkCancelled(cancelled);
+            VisitFrame frame = stack.pop();
+            BizTask node = frame.node;
+            String bullet = frame.depth == 0 ? (seqById.getOrDefault(node.getId(), 0) + 1) + ". "
+                    : (frame.depth == 1 ? "  - " : "    · ");
+            String realTag = "T" + (plans.size() + 1);
+            String parentTag = frame.depth == 0 || node.getParentId() == null
+                    ? null : tagById.get(node.getParentId());
+            String tagPart = frame.depth == 0
+                    ? "[" + realTag + "][第1层] "
+                    : (parentTag != null
+                        ? "[" + realTag + "][第" + (frame.depth + 1) + "层][父级:" + parentTag + "] "
+                        : "[" + realTag + "][第" + (frame.depth + 1) + "层][上级路径已压缩] ");
+            String lineForCost = bullet + tagPart + taskLine(node, frame.depth, frame.orphanRoot) + "\n";
+            int status = node.getStatus() == null ? 0 : node.getStatus();
+            boolean hasLogs = logsByTask.containsKey(node.getId());
+            boolean critical = status != 2 || (node.getIsKey() != null && node.getIsKey() == 1) || hasLogs;
+            int logsTok = hasLogs
+                    ? estimateTokens(buildLogsStr(logsByTask.get(node.getId()), frame.depth))
+                    : 0;
+            boolean inPeriod = node.getPlanDate() != null && !node.getPlanDate().isBefore(startDate)
+                    && !node.getPlanDate().isAfter(endDate);
+            tagById.put(node.getId(), realTag);
+            plans.add(new NodePlan(node, frame.depth, frame.orphanRoot, critical,
+                    children.containsKey(node.getId()), inPeriod,
+                    withContentIds.contains(node.getId()),
+                    estimateTokens(lineForCost), lineForCost.length(), logsTok));
+            List<BizTask> kids = children.getOrDefault(node.getId(), List.of());
+            for (int i = kids.size() - 1; i >= 0; i--) {
+                stack.push(new VisitFrame(kids.get(i), frame.depth + 1, false));
             }
         }
+        return plans;
+    }
 
-        for (BizTask child : childrenMap.getOrDefault(node.getId(), List.of())) {
-            renderTaskTree(out, child, depth + 1, false, childrenMap, logsByTask,
-                    contentById, expandedIds, seqById, logTotalBudget, logsUsed);
+    /**
+     * 阶段2：优先级预算分配（确定性、公平）：
+     * ① 关键任务（未完成/重点/带跟进）身份预留 = min(Σ行+跟进, 正文预算×3/4)——先保行再保跟进，
+     *    超出时第一轮按等额公平上限分配、第二轮用剩余额度按渲染序补发（防全跳过浪费额度），
+     *    仍放不下的关键任务如实计入 criticalSkipped（II.10/II.11）；
+     * ② 非关键任务按渲染序（父先子）取行；
+     * ③ <b>不在此处授予详情</b>（A6r3）——按详情优先级（关键渲染序 → 周期内非关键 → 周期外骨架）
+     *    收集候选写入 {@code detailCandidates}，正文读取后按<b>实际渲染成本</b>在
+     *    {@link #fetchAndAllocateDetails} 中分配（固定额度无法覆盖 Emoji 等高成本详情）；
+     * ④ 未获行者：真实容器 → COMPRESS（仅层级表达）；叶子 → SKIP（III：叶子绝不计为压缩）。
+     *
+     * @param detailCandidates 输出：按详情分配优先级排序的候选（decision=LINE 且 hasContent）
+     * @return 行与跟进分配后剩余的正文预算（详情分配从这里扣）
+     */
+    private int allocatePlans(List<NodePlan> plans, int bodyBudget, int[] criticalSkipped,
+                              List<NodePlan> detailCandidates) {
+        List<NodePlan> criticals = new ArrayList<>();
+        for (NodePlan p : plans) {
+            if (p.critical) {
+                criticals.add(p);
+            }
         }
+        int n = criticals.size();
+        long sumIdentity = 0;
+        for (NodePlan p : criticals) {
+            sumIdentity += p.lineTok + p.logsTok;
+        }
+        long cap = Math.min(sumIdentity, bodyBudget * 3L / 4);
+        int used = 0;
+        List<NodePlan> granted = new ArrayList<>();
+        if (sumIdentity <= bodyBudget * 3L / 4) {
+            for (NodePlan p : criticals) {
+                p.decision = "LINE";
+                granted.add(p);
+                used += p.lineTok + p.logsTok;
+            }
+        } else {
+            int share = n == 0 ? 0 : (int) (cap / n); // 等额公平上限（确定性）
+            for (NodePlan p : criticals) {
+                if (p.lineTok + p.logsTok <= share && used + p.lineTok + p.logsTok <= cap) {
+                    p.decision = "LINE";
+                    granted.add(p);
+                    used += p.lineTok + p.logsTok;
+                }
+            }
+            // 第二轮：未获额度的关键任务按渲染序用剩余预留（cap−used）补发——
+            // 防止 identity 普遍大于等额 share 时全部被跳过、额度白白留给非关键任务；
+            // 仍放不下的才如实计入 criticalSkipped（确定性：渲染序 + 单调 used）
+            for (NodePlan p : criticals) {
+                if (p.decision != null) {
+                    continue;
+                }
+                if (used + p.lineTok + p.logsTok <= cap) {
+                    p.decision = "LINE";
+                    granted.add(p);
+                    used += p.lineTok + p.logsTok;
+                } else {
+                    p.decision = "SKIP";
+                    criticalSkipped[0]++;
+                }
+            }
+        }
+        int freePool = bodyBudget - used;
+        // ② 非关键任务的行（渲染序）
+        for (NodePlan p : plans) {
+            if (p.critical) {
+                continue;
+            }
+            if (p.lineTok <= freePool) {
+                p.decision = "LINE";
+                freePool -= p.lineTok;
+            }
+        }
+        // ③ 详情候选（优先级顺序，不授予、不扣费）：关键（渲染序）→ 周期内非关键 → 周期外骨架
+        List<NodePlan> upgrade = new ArrayList<>(granted);
+        List<NodePlan> nonCritLine = new ArrayList<>();
+        for (NodePlan p : plans) {
+            if (!p.critical && "LINE".equals(p.decision)) {
+                nonCritLine.add(p);
+            }
+        }
+        nonCritLine.sort((a, b) -> a.inPeriod == b.inPeriod ? 0 : (a.inPeriod ? -1 : 1));
+        upgrade.addAll(nonCritLine);
+        for (NodePlan p : upgrade) {
+            if (p.hasContent) { // 只有确实有正文的节点才是详情候选
+                detailCandidates.add(p);
+            }
+        }
+        // ④ 未获行收尾
+        for (NodePlan p : plans) {
+            if (p.decision == null) {
+                p.decision = p.hasChildren ? "COMPRESS" : "SKIP";
+            }
+        }
+        return freePool;
+    }
+
+    /** 详情行最小可能成本（Token）：depth0 + 1 个 ASCII 字符正文的详情行 ≈4，用于预算耗尽后停止读取后续批次 */
+    private static final int DETAIL_LINE_MIN_TOKENS = 4;
+
+    /**
+     * 阶段3/4（A6r3）：候选详情按<b>实际渲染成本</b>分配——分批读取候选正文（不读非候选、
+     * 预算耗尽即停读），逐个用与 {@link #renderDecided} 完全相同的
+     * {@link #detailLineOf} 构造详情行并核算 Token，能装下才授予 FULL；
+     * 装不下保持 LINE（标题/状态保留，属「可选内容减少」而非任务数量省略）。
+     * 单节点成本 = 实际截断正文 + 缩进 + 「详情」标签 + 换行，与渲染逐字一致，规划与渲染不再各算各的。
+     *
+     * @param candidates 按详情优先级排序的候选（{@link #allocatePlans} 产出）
+     * @param freePool   行与跟进分配后剩余的正文预算
+     * @return FULL 节点的 id→原文（渲染只读这些）
+     */
+    private Map<Long, String> fetchAndAllocateDetails(Long userId, String scope,
+                                                      List<NodePlan> candidates, int freePool,
+                                                      BooleanSupplier cancelled, int[] batches,
+                                                      int[] omittedOut) {
+        Map<Long, String> contentById = new LinkedHashMap<>();
+        int remaining = freePool;
+        for (int i = 0; i < candidates.size(); i += DETAIL_BATCH_SIZE) {
+            if (remaining < DETAIL_LINE_MIN_TOKENS) {
+                // 预算已不足以放下任何详情行：停止读取后续批次（不无差别加载正文）
+                omittedOut[0] += candidates.size() - i;
+                break;
+            }
+            checkCancelled(cancelled);
+            List<NodePlan> batch = candidates.subList(i, Math.min(i + DETAIL_BATCH_SIZE, candidates.size()));
+            List<Long> ids = new ArrayList<>(batch.size());
+            for (NodePlan p : batch) {
+                ids.add(p.node.getId());
+            }
+            Map<Long, String> rows = fetchContentRows(userId, scope, ids, cancelled, batches);
+            for (NodePlan p : batch) {
+                String raw = rows.get(p.node.getId());
+                if (raw == null) {
+                    continue; // 读取间隙被并发删除：保持 LINE，不计省略（无正文可展示）
+                }
+                String detailLine = detailLineOf(p.depth, raw);
+                if (detailLine.isEmpty()) {
+                    continue; // 正文仅空白（clip 后无可见内容）：无信息可省，不授予也不计省略
+                }
+                int cost = estimateTokens(detailLine);
+                if (cost <= remaining) {
+                    p.decision = "FULL";
+                    contentById.put(p.node.getId(), raw);
+                    remaining -= cost;
+                } else {
+                    omittedOut[0]++; // 实际成本超出剩余预算：降级为 LINE（标题/状态保留）
+                }
+            }
+        }
+        return contentById;
+    }
+
+    /**
+     * 详情行构造（规划与渲染<b>共用</b>，A6r3）：缩进 + 「详情」标签 + clip60 正文 + 换行。
+     * 返回空串表示无可见正文（不渲染、不计成本）。
+     */
+    private static String detailLineOf(int depth, String content) {
+        String desc = clip(content, 60);
+        if (desc.isEmpty()) {
+            return "";
+        }
+        return "  ".repeat(Math.min(depth, RENDER_INDENT_CAP)) + "  详情：" + desc + "\n";
+    }
+
+    /**
+     * 阶段2.5：跟进跨任务全局公平选择（VI）——保留窗口函数的每任务候选（≤3、时间降序），
+     * 全局预算 G 下：①按（重要任务优先、最新时间、id）每任务先保 1 条；②剩余名额按
+     * (create_time 降序, id 降序) 全局填充，单任务仍 ≤3；空白候选已在读取期剔除；
+     * 已被输入预算淘汰（决策非 LINE/FULL）的任务不占名额；全部排序带 id 决序 → 重复执行结果一致。
+     */
+    private Map<Long, List<BizTaskLog>> selectLogsFairly(List<NodePlan> plans,
+                                                          Map<Long, List<BizTaskLog>> candidatesByTask,
+                                                          int budget) {
+        Map<Long, List<BizTaskLog>> selected = new LinkedHashMap<>();
+        if (budget <= 0) {
+            return selected;
+        }
+        List<NodePlan> tasks = new ArrayList<>();
+        for (NodePlan p : plans) {
+            if ("LINE".equals(p.decision) || "FULL".equals(p.decision)) {
+                List<BizTaskLog> cands = candidatesByTask.get(p.node.getId());
+                if (cands != null && !cands.isEmpty()) {
+                    tasks.add(p);
+                }
+            }
+        }
+        // 任务优先级：重要（未完成/重点）在前 → 最新跟进时间在前 → 同刻按【跟进记录 id 降序】
+        // （A6r3：不得用任务 id 升序替代——31 条同刻记录必须保留最新跟进 id 102..131、排除 101）
+        // → 任务 id 仅作最终稳定排序（保证确定性；候选列表已按 time desc, id desc 排好，get(0) 即该任务最新一条）
+        tasks.sort(Comparator
+                .comparingInt((NodePlan p) -> importantTask(p.node) ? 0 : 1)
+                .thenComparing((NodePlan p) -> {
+                    LocalDateTime t = candidatesByTask.get(p.node.getId()).get(0).getCreateTime();
+                    return t == null ? LocalDateTime.MIN : t;
+                }, Comparator.reverseOrder())
+                .thenComparing((NodePlan p) -> {
+                    Long lid = candidatesByTask.get(p.node.getId()).get(0).getId();
+                    return lid == null ? Long.MIN_VALUE : lid;
+                }, Comparator.reverseOrder())
+                .thenComparing(p -> p.node.getId()));
+        int slots = budget;
+        for (NodePlan p : tasks) { // ① 每任务先保 1 条（多任务各得一条，再谈其余）
+            if (slots <= 0) {
+                break;
+            }
+            selected.computeIfAbsent(p.node.getId(), k -> new ArrayList<>())
+                    .add(candidatesByTask.get(p.node.getId()).get(0));
+            slots--;
+        }
+        if (slots > 0) { // ② 剩余名额按全局 (time desc, id desc) 填充
+            List<BizTaskLog> rest = new ArrayList<>();
+            for (NodePlan p : tasks) {
+                List<BizTaskLog> cands = candidatesByTask.get(p.node.getId());
+                List<BizTaskLog> sel = selected.get(p.node.getId());
+                for (int i = (sel == null ? 0 : sel.size()); i < cands.size(); i++) {
+                    rest.add(cands.get(i));
+                }
+            }
+            rest.sort(LOG_TIME_DESC);
+            for (BizTaskLog l : rest) {
+                if (slots <= 0) {
+                    break;
+                }
+                List<BizTaskLog> sel = selected.computeIfAbsent(l.getTaskId(), k -> new ArrayList<>());
+                if (sel.size() >= LOGS_PER_TASK) {
+                    continue;
+                }
+                sel.add(l);
+                slots--;
+            }
+        }
+        selected.values().forEach(list -> list.sort(LOG_TIME_DESC)); // 兜底稳定序
+        return selected;
+    }
+
+    private static boolean importantTask(BizTask t) {
+        int s = t.getStatus() == null ? 0 : t.getStatus();
+        return s != 2 || (t.getIsKey() != null && t.getIsKey() == 1);
+    }
+
+    /** 跟进行串（计划成本与渲染共用同一格式；渲染只发全局选择后的子集） */
+    private String buildLogsStr(List<BizTaskLog> logs, int depth) {
+        StringBuilder sb = new StringBuilder();
+        String indent = "  ".repeat(Math.min(depth, RENDER_INDENT_CAP));
+        for (BizTaskLog l : logs) {
+            sb.append(indent).append("  · 跟进(").append(logTypeLabel(l.getLogType()))
+                    .append(")：").append(clip(l.getContent(), 40));
+            if (l.getCreateTime() != null) {
+                sb.append("（").append(l.getCreateTime().format(LOG_DATE)).append("）");
+            }
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 阶段3：只渲染决定保留的内容（计划序即前序）——不再整段预渲染。
+     * 每节点：行 +（FULL 才有）详情 +（已选择的）跟进；行成本已由阶段1授予，此处再过
+     * 字符硬界（独立于 Token 估算）作兜底降级；压缩节点的后代以「上级路径已压缩」续展。
+     * 压缩计数只统计确有已写出后代的真实层级容器，否则归入输入预算省略——分类真实、不重复计。
+     */
+    private RenderPass renderDecided(List<NodePlan> plans, Map<Long, List<BizTask>> children,
+                                     Map<Long, List<BizTaskLog>> selectedLogs,
+                                     Map<Long, String> contentById,
+                                     Map<Long, Integer> seqById, long charBudget,
+                                     BooleanSupplier cancelled) {
+        RenderPass pass = new RenderPass();
+        Map<Long, String> writtenTag = new HashMap<>();
+        long bodyChars = 0;
+        List<Long> compressedIds = new ArrayList<>();
+        for (NodePlan p : plans) {
+            checkCancelled(cancelled);
+            if (!pass.rendered.add(p.node.getId())) {
+                pass.renderAnomaly[0]++;
+                continue;
+            }
+            String tag = "T" + (++pass.tagSeq[0]);
+            String tagPart;
+            if (p.depth == 0) {
+                tagPart = "[" + tag + "][第1层] ";
+            } else {
+                String parentTag = p.node.getParentId() == null ? null : writtenTag.get(p.node.getParentId());
+                tagPart = parentTag != null
+                        ? "[" + tag + "][第" + (p.depth + 1) + "层][父级:" + parentTag + "] "
+                        : "[" + tag + "][第" + (p.depth + 1) + "层][上级路径已压缩] ";
+            }
+            String bullet = p.depth == 0 ? (seqById.getOrDefault(p.node.getId(), 0) + 1) + ". "
+                    : (p.depth == 1 ? "  - " : "    · ");
+            String line = bullet + tagPart + taskLine(p.node, p.depth, p.orphanRoot) + "\n";
+            // 详情行与分配阶段共用 detailLineOf：规划成本 = 渲染成本（A6r3）
+            String detailLine = "FULL".equals(p.decision)
+                    ? detailLineOf(p.depth, contentById.get(p.node.getId())) : "";
+            String logsStr = "";
+            List<BizTaskLog> sel = selectedLogs.get(p.node.getId());
+            if (sel != null && !sel.isEmpty()) {
+                logsStr = buildLogsStr(sel, p.depth);
+            }
+            long nodeChars = line.length() + detailLine.length() + logsStr.length();
+            String decision = p.decision;
+            if (bodyChars + nodeChars > charBudget) {
+                // 字符硬界（独立于 Token 估算）：降级为压缩/省略，绝不 substring 截断整段
+                decision = p.hasChildren ? "COMPRESS" : "SKIP";
+            }
+            if ("FULL".equals(decision) || "LINE".equals(decision)) {
+                pass.body.append(line);
+                if (!detailLine.isEmpty()) {
+                    pass.body.append(detailLine);
+                }
+                if (!logsStr.isEmpty()) {
+                    pass.body.append(logsStr);
+                }
+                bodyChars += nodeChars;
+                writtenTag.put(p.node.getId(), tag);
+            } else if ("COMPRESS".equals(decision)) {
+                compressedIds.add(p.node.getId());
+            } else {
+                pass.inputSkipped[0]++;
+            }
+        }
+        for (Long id : compressedIds) {
+            if (hasWrittenDescendant(id, children, writtenTag)) {
+                pass.compressed[0]++;
+            } else {
+                pass.inputSkipped[0]++; // 无已写出后代的“压缩”实为省略：归入输入预算省略
+            }
+        }
+        return pass;
+    }
+
+    /** 该节点子树中是否存在已写出的后代（单父结构无环，BFS 有界） */
+    private static boolean hasWrittenDescendant(Long id, Map<Long, List<BizTask>> children,
+                                               Map<Long, String> writtenTag) {
+        Deque<Long> queue = new ArrayDeque<>();
+        queue.add(id);
+        while (!queue.isEmpty()) {
+            Long cur = queue.poll();
+            for (BizTask c : children.getOrDefault(cur, List.of())) {
+                if (writtenTag.containsKey(c.getId())) {
+                    return true;
+                }
+                queue.add(c.getId());
+            }
+        }
+        return false;
     }
 
     /** 单任务行：标题 + 状态 + 元信息（缩进由调用方 bullet 控制） */
@@ -983,21 +2043,24 @@ public class ReportService {
     /**
      * 调用 OpenAI / DeepSeek 兼容的 Chat Completions 接口，返回 Markdown 正文。
      *
-     * @param maxTokens 输出上限（max_tokens，防失控长文）
+     * @param reportType 报告类型——max_tokens 与发送终检都从同一 {@link #budgetFor} 预算对象取，
+     *                   保证「检查的」与「发送的」是同一个值（A6r3）
      * @throws IllegalStateException 未配置 apiKey 或响应不可解析
      */
-    private String callChatModel(String prompt, int maxTokens) {
+    private String callChatModel(String prompt, String reportType) {
         if (apiKey == null || apiKey.isBlank()) {
             throw new IllegalStateException("未配置 AI api-key（application.yml 的 ai.api-key 或环境变量 AI_API_KEY）");
         }
+        ReportTokenBudget budget = budgetFor(reportType);
+        enforceFinalInputBudget(budget, prompt); // A6r3：同步路径发送前终检（与请求 max_tokens 同源）
 
         Map<String, Object> requestBody = new LinkedHashMap<>();
         requestBody.put("model", model);
         requestBody.put("messages", List.of(
-                Map.of("role", "system", "content", "你是一个专业的工作汇报助手，输出结构化的 Markdown 报告。"),
+                Map.of("role", "system", "content", SYSTEM_PROMPT),
                 Map.of("role", "user", "content", prompt)));
         requestBody.put("temperature", 0.7);
-        requestBody.put("max_tokens", maxTokens);
+        requestBody.put("max_tokens", budget.outputTokens);
 
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
@@ -1045,12 +2108,7 @@ public class ReportService {
         // 默认只统计公司任务；个人报告必须由请求显式指定范围
         String scope = TaskScope.normalize(req.taskScope());
 
-        // ① 数据准备 + Prompt 构建（与同步路径共用 buildPrompt：
-        //    完整统计走数据库聚合、明细/跟进按 Prompt 预算限量读取，不再整段载入周期内任务；
-        //    任务/祖先/跟进查询同时限定 userId + 范围，工作报告不会混入个人任务）
-        String prompt = buildPrompt(userId, scope, req.reportType(), req.startDate(), req.endDate());
-
-        // ③ 落库对象先备好，流结束后补 content 再 insert
+        // 落库对象先备好，流结束后补 content 再 insert
         BizReport report = new BizReport();
         report.setUserId(userId);
         report.setReportType(req.reportType());
@@ -1060,26 +2118,93 @@ public class ReportService {
         report.setAiModel(model);
         report.setCreateTime(LocalDateTime.now());
 
-        // ④ 大模型流式调用与 SSE 推送在独立线程执行（有界线程池，满员快速拒绝）
+        // A6r2（VIII）：先登记取消信号 + 尽早建立 SSE 连接，再把数据准备与 AI 调用一并
+        // 移入受控异步（有界 sseExecutor）——Controller 同步段不再做重活，客户端断开/超时
+        // 在数据准备期间即可通过 emitter 回调及时触发取消；prep 内每个分页/批次/节点/规划
+        // 阶段检查该信号，尽快停止后续查询与字符串构建；AI 调用前还有显式取消检查兜底。
         InflightGeneration inflight = new InflightGeneration(sseExecutor);
-        // 客户端断开 / SSE 超时 / 连接异常 → 取消任务并关闭上游模型流；
-        // 任务里的取消检查与部分内容保全（savePartialOnFailure）负责收尾。
         emitter.onCompletion(inflight::cancel);
         emitter.onError(t -> inflight.cancel());
         emitter.onTimeout(() -> {
+            // 注意：SseEmitter 回调为单槽位，本注册覆盖 Controller 侧 onTimeout(complete)——
+            // 此处合并语义：先取消任务，再安全关闭连接（重复 complete 静默忽略）
             log.warn("SSE 报告生成超时，取消任务: userId={}", userId);
             inflight.cancel();
+            try {
+                emitter.complete();
+            } catch (IllegalStateException ignored) {
+                // 已处于终态：忽略
+            }
         });
+        try {
+            // 尽早提交注释事件：提交响应头，让客户端立即感知连接建立、容器开始感知连接断开
+            emitter.send(SseEmitter.event().comment("connected"));
+        } catch (Exception e) {
+            log.info("SSE 连接建立即失败（客户端可能已断开）: userId={}", userId);
+            inflight.cancel();
+            return;
+        }
 
+        // ④ 数据准备 + Prompt 构建 + 大模型流式调用统一在受控线程池执行
+        // A6r2（VIII）准备阶段活性探针：容器在无写操作时感知不到客户端断开（onError 不触发），
+        // 取消信号到不了准备阶段 → 旧实现会跑完 prep 并调用付费模型。这里以 ≤200ms 间隔向连接
+        // 写入 SSE 注释心跳：TCP 半关闭下单次写可能被缓冲（不抛错），周期心跳保证后续写必然
+        // 收到 RST 而失败 → 立即取消；各准备检查点随后中止，AI 调用前另有终检兜底。
+        AtomicLong lastProbeNanos = new AtomicLong(System.nanoTime());
+        BooleanSupplier livenessProbe = () -> {
+            if (inflight.isCancelled()) {
+                return true;
+            }
+            long now = System.nanoTime();
+            long last = lastProbeNanos.get();
+            if (now - last >= TimeUnit.MILLISECONDS.toNanos(200)
+                    && lastProbeNanos.compareAndSet(last, now)) {
+                try {
+                    emitter.send(SseEmitter.event().comment("hb"));
+                } catch (Exception e) {
+                    log.info("SSE 心跳写失败（客户端已断开），取消报告生成: userId={}", userId);
+                    inflight.cancel();
+                    Thread.interrupted(); // cancel(true) 会中断自身任务线程：清标记防污染后续阶段
+                    return true;
+                }
+            }
+            return inflight.isCancelled();
+        };
         Future<?> future;
         try {
             future = sseExecutor.submit(() -> {
                 if (inflight.isCancelled()) {
-                    return; // 排队期间已被取消：不调 AI、立即让出（排队容量已由 cancel 移除释放）
+                    return; // 排队期间已被取消：不查库、不调 AI（排队容量已由 cancel 移除释放）
                 }
                 inFlight.add(inflight);
                 try {
+                    // 与同步路径共用 buildPrompt：批量结构索引 + 明细/跟进分批 + 优先级预算规划；
+                    // 任务/祖先/跟进查询同时限定 userId + 范围，工作报告不会混入个人任务
+                    String prompt = buildPrompt(userId, scope, req.reportType(),
+                            req.startDate(), req.endDate(), livenessProbe);
+                    if (inflight.isCancelled()) {
+                        // AI 调用前最后一道取消检查：取消后绝不调用付费模型
+                        return;
+                    }
+                    // 终检强制活性探测（跳过节流）：此刻连接已死则写入必失败 → 不调用付费模型
+                    try {
+                        emitter.send(SseEmitter.event().comment("hb"));
+                    } catch (Exception e) {
+                        log.info("AI 调用前活性终检失败（客户端已断开），取消生成: userId={}", userId);
+                        inflight.cancel();
+                        Thread.interrupted();
+                        return;
+                    }
                     doStreamGenerate(report, prompt, emitter, inflight);
+                } catch (CancelledPromptException e) {
+                    log.info("报告数据准备阶段已取消，停止后续查询与构建: userId={}", userId);
+                } catch (BizException e) {
+                    // 冷却/预算等业务异常 → SSE error 事件（不落全局异常处理器）
+                    sendErrorEvent(emitter, e.getMessage());
+                } catch (Throwable t) {
+                    // 任何内部异常统一转业务化提示，不向客户端暴露 SQL/密钥/堆栈
+                    log.warn("SSE 报告生成任务异常: userId={}", userId, t);
+                    sendErrorEvent(emitter, "报告生成失败，请稍后重试");
                 } finally {
                     inFlight.remove(inflight);
                 }
@@ -1115,7 +2240,7 @@ public class ReportService {
                     // 推送失败（客户端断开等）→ 抛运行时异常，由下方统一走 error 事件
                     throw new IllegalStateException("SSE 推送失败，客户端可能已断开", e);
                 }
-            }, outputBudget(report.getReportType()), inflight);
+            }, report.getReportType(), inflight);
 
             report.setContent(markdown.toString());
             bizReportMapper.insert(report);
@@ -1165,20 +2290,22 @@ public class ReportService {
      * data: [DONE]
      * </pre>
      */
-    private void streamChatModel(String prompt, ChunkConsumer onChunk, int maxTokens,
+    private void streamChatModel(String prompt, ChunkConsumer onChunk, String reportType,
                                  InflightGeneration inflight) {
         if (apiKey == null || apiKey.isBlank()) {
             throw new IllegalStateException("未配置 AI api-key（application.yml 的 ai.api-key 或环境变量 AI_API_KEY）");
         }
+        ReportTokenBudget budget = budgetFor(reportType);
+        enforceFinalInputBudget(budget, prompt); // A6r3：SSE 路径发送前终检（与请求 max_tokens 同源，AI 调用前最后一道）
 
         Map<String, Object> requestBody = new LinkedHashMap<>();
         requestBody.put("model", model);
         requestBody.put("messages", List.of(
-                Map.of("role", "system", "content", "你是一个专业的工作汇报助手，输出结构化的 Markdown 报告。"),
+                Map.of("role", "system", "content", SYSTEM_PROMPT),
                 Map.of("role", "user", "content", prompt)));
         requestBody.put("temperature", 0.7);
         requestBody.put("stream", true); // ★ 开启流式模式
-        requestBody.put("max_tokens", maxTokens);
+        requestBody.put("max_tokens", budget.outputTokens);
 
         String url = (baseUrl.endsWith("/") ? baseUrl : baseUrl + "/") + "chat/completions";
         HttpRequest request;
