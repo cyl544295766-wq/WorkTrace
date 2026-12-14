@@ -73,6 +73,8 @@ class TaskScopeTransactionTest {
                 """);
         MybatisConfiguration configuration = new MybatisConfiguration();
         configuration.setMapUnderscoreToCamelCase(true);
+        // 与生产 application.yml 一致：关闭会话级一级缓存（B2，杜绝同事务内陈旧读）
+        configuration.setLocalCacheScope(org.apache.ibatis.session.LocalCacheScope.STATEMENT);
         MybatisSqlSessionFactoryBean factory = new MybatisSqlSessionFactoryBean();
         factory.setDataSource(dataSource);
         factory.setConfiguration(configuration);
@@ -279,9 +281,11 @@ class TaskScopeTransactionTest {
         assertNull(moved.getFinishTime(), "移出完成后回读实体的完成时间必须为空");
         assertNull(jdbc.queryForObject("SELECT finish_time FROM biz_task WHERE id=10", Object.class),
                 "数据库中的 finish_time 必须被清成 NULL");
-        assertEquals(100, jdbc.queryForObject(
+        // B2 统一取消完成规则：非完成态不得保留 100% 进度——父任务(10)移出完成时
+        // 直接子任务(11)仍为已完成(100)，进度改为子任务均值并封顶 99（消除状态×进度矛盾）
+        assertEquals(99, jdbc.queryForObject(
                 "SELECT progress FROM biz_task WHERE id=10", Integer.class).intValue(),
-                "移出完成不触碰未提交的进度（保持 100）");
+                "移出完成后进度=子任务均值且封顶 99（不再保留 100）");
     }
 
     private static com.worktrace.task.dto.TaskCreateReq createReq(Long parentId, Integer status, Integer progress) {

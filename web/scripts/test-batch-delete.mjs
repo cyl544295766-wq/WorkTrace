@@ -12,9 +12,9 @@ const source = readFileSync(new URL('../src/views/TaskList.vue', import.meta.url
 const ast = ts.createSourceFile('TaskList.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
 const names = [
   // 删除核心（B1）
-  'batchDelete', 'handleDelete', 'dedupeDeleteTargets', 'classifyDeleteError', 'apiErrorCode',
+  'batchDelete', 'handleDelete', 'dedupeTopTargets', 'classifyDeleteError', 'apiErrorCode',
   'applyDeleteResults', 'resolveUnknownOutcomes', 'collectSubtreeIds', 'removeById', 'removeDeletedTasks',
-  'announceDeleteOutcome', 'batchSetDone',
+  'announceDeleteOutcome', 'applyAffectedTasks', 'fromApiStatus', 'batchSetDone',
   // 删除依赖的保存 / 派生 / 加载链
   'snapshot', 'savedFields', 'changedFields', 'persistDiff', 'enqueueSave', 'flushTaskSave',
   'buildUpdateBody', 'retrySave', 'reapplyPendingSaves',
@@ -104,14 +104,22 @@ function makeServer(initialRows = []) {
  * not-found-gone = 404 但服务端实际已被他端删除（核实后应视为成功）；
  * hang = 挂起，由测试通过 call.succeed()/call.fail() 手动推进。
  */
-function makeDelete(server, script = () => 'ok') {
+function makeDelete(server, script = () => 'ok', { affected } = {}) {
   const calls = []
   const httpDelete = (url) => new Promise((resolve, reject) => {
     const id = Number(String(url).split('/').pop())
     const mode = script(id, calls.length)
     const call = { id, url, mode }
     calls.push(call)
-    const succeed = () => { server.remove(id); resolve(undefined) }
+    // B2：删除成功响应携带服务端同事务派生的父状态确认结果（affected 按目标任务注入）
+    const succeed = () => {
+      server.remove(id)
+      resolve({
+        taskId: id, completed: null,
+        affectedCount: affected ? affected(id).length : 0,
+        affectedTasks: affected ? affected(id) : [],
+      })
+    }
     const fail = (code, message) => reject({ code, message }) // ApiError 同形：数字 code
     call.succeed = succeed
     call.fail = fail
@@ -200,7 +208,8 @@ function harness({ server, httpDelete, httpPut, fetchImpl, confirmFn } = {}) {
     },
     failedSaves: { value: new Set() },
     pendingSaves: new Map(), saveChains: new Map(),
-    batchDeleting: { value: false }, deletingIds: new Set(), sessionDeletedIds: new Set(),
+    batchDeleting: { value: false }, batchCompleting: { value: false },
+    deletingIds: new Set(), completingIds: new Set(), sessionDeletedIds: new Set(),
     STATUS_TO_API: { todo: 0, doing: 1, done: 2, delayed: 3 },
     PRIORITY_TO_API: { low: 1, medium: 2, high: 3 },
     httpDelete: httpDelete ?? (() => Promise.resolve()),
@@ -549,11 +558,17 @@ test('场景11 删除未完成子任务失败：父任务不得被判完成、�
   assert.equal(server.get(50).status, 1, '服务端父状态未被污染')
 })
 
-test('场景12 删除最后一个未完成子任务成功：父任务自动完成并回写服务端', async () => {
+test('场景12 删除最后一个未完成子任务成功：父状态由服务端确认结果同步（前端零 PUT）', async () => {
+  const parentDoneAt = '2026-12-13T12:00:00'
   const server = makeServer([
     apiRow(60, { status: 1 }), apiRow(61, { parentId: 60, status: 2 }), apiRow(62, { parentId: 60, status: 1 }),
   ])
-  const { httpDelete } = makeDelete(server, () => 'ok')
+  // B2：父任务完成由后端删除事务同派生并随 VO 返回（真实后端行为由 TaskCompletionTest 覆盖）
+  const { httpDelete } = makeDelete(server, () => 'ok', {
+    affected: (id) => (id === 62
+      ? [{ id: 60, status: 2, progress: 100, finishTime: parentDoneAt }]
+      : []),
+  })
   const { calls: putCalls, httpPut } = makePut(server)
   const p = row(60, { status: 'doing' })
   const done = row(61, { parentId: 60, status: 'done' })
@@ -566,20 +581,26 @@ test('场景12 删除最后一个未完成子任务成功：父任务自动完�
   await ctx.batchDelete()
 
   assert.equal(ctx.tasks.value.length, 1, '子任务移除')
-  assert.equal(ctx.tasks.value[0].status, 'done', '剩余子任务全完成 → 父自动完成')
-  assert.equal(putCalls.length, 1, '父状态回写一次')
-  assert.equal(putCalls[0].body.id, 60)
-  assert.equal(putCalls[0].body.status, 2, '回写 done')
-  assert.equal(server.get(60).status, 2, '服务端父状态已更新')
+  assert.equal(ctx.tasks.value[0].status, 'done', '剩余子任务全完成 → 父自动完成（服务端确认）')
+  assert.equal(ctx.tasks.value[0].progress, 100, '父进度 100（服务端确认）')
+  assert.equal(ctx.tasks.value[0].finishTime, parentDoneAt, '父完成时间来自服务端确认结果')
+  assert.equal(putCalls.length, 0, 'B2：前端不再发送父状态 PUT（服务端同事务派生）')
   assert.equal(messages.success.length, 1, '删除成功提示')
 })
 
-test('场景13 删除成功但父任务状态保存失败：不恢复已删任务、不误报全部成功、保留未保存徽标', async () => {
+test('场景13 删除后父状态由服务端确认结果同步（B2 原子派生：不再存在单独的父状态保存失败）', async () => {
+  // B2 适配：父状态与删除在同一后端事务内完成，旧「删除成功但父状态保存失败」的
+  // 半截状态不复存在——前端只应用 VO 确认结果，零 PUT、零未保存徽标。
+  const parentDoneAt = '2026-12-13T12:00:00'
   const server = makeServer([
     apiRow(70, { status: 1 }), apiRow(71, { parentId: 70, status: 2 }), apiRow(72, { parentId: 70, status: 1 }),
   ])
-  const { httpDelete } = makeDelete(server, () => 'ok')
-  const { httpPut } = makePut(server, { failWhen: (body) => body.id === 70 })
+  const { httpDelete } = makeDelete(server, () => 'ok', {
+    affected: (id) => (id === 72
+      ? [{ id: 70, status: 2, progress: 100, finishTime: parentDoneAt }]
+      : []),
+  })
+  const { calls: putCalls, httpPut } = makePut(server, { failWhen: () => true })
   const p = row(70, { status: 'doing' })
   const done = row(71, { parentId: 70, status: 'done' })
   const todo = row(72, { parentId: 70, status: 'doing' })
@@ -592,20 +613,25 @@ test('场景13 删除成功但父任务状态保存失败：不恢复已删任�
 
   assert.equal(ctx.tasks.value.length, 1, '已删任务不得被恢复')
   assert.equal(ctx.tasks.value[0].id, 70, '父任务仍在')
-  assert.equal(ctx.tasks.value[0].status, 'done', '本地意图保留（用户看到的状态不回滚）')
-  assert.equal(server.get(70).status, 1, '服务端仍为原值')
-  assert.equal(ctx.failedSaves.value.has(70), true, '父任务保留「未保存」徽标供重试')
-  assert.equal(messages.success.length, 0, '不得提示全部成功')
-  assert.equal(messages.warning.length, 1)
-  assert.match(messages.warning[0], /任务已删除，但部分关联任务状态尚未保存，请重试保存/)
+  assert.equal(ctx.tasks.value[0].status, 'done', '父状态以服务端确认结果为准')
+  assert.equal(ctx.tasks.value[0].finishTime, parentDoneAt)
+  assert.equal(putCalls.length, 0, '前端不再发送任何父状态 PUT（后端原子派生）')
+  assert.equal(ctx.failedSaves.value.size, 0, '不存在需要重试的父状态保存')
+  assert.equal(messages.success.length, 1, '删除成功即提示成功（无保存失败分支）')
 })
 
-test('场景14 重试父任务保存只重发状态、绝不再次删除任务', async () => {
+test('场景14 父状态由服务端确认后无待保存补丁：retrySave 为无害 no-op 且绝不再次删除', async () => {
+  // B2 适配：父状态不再经前端保存（服务端同事务派生）→ 不存在「重试父状态保存」路径；
+  // 验证 retrySave 对已同步完成的父任务不产生任何请求、更不会重复 DELETE。
   const server = makeServer([
     apiRow(70, { status: 1 }), apiRow(71, { parentId: 70, status: 2 }), apiRow(72, { parentId: 70, status: 1 }),
   ])
-  const del = makeDelete(server, () => 'ok')
-  const put = makePut(server, { failWhen: (body, index) => body.id === 70 && index === 0 })
+  const del = makeDelete(server, () => 'ok', {
+    affected: (id) => (id === 72
+      ? [{ id: 70, status: 2, progress: 100, finishTime: '2026-12-13T12:00:00' }]
+      : []),
+  })
+  const put = makePut(server)
   const p = row(70, { status: 'doing' })
   p.children = [row(71, { parentId: 70, status: 'done' }), row(72, { parentId: 70, status: 'doing' })]
   const { ctx } = harness({ server, httpDelete: del.httpDelete, httpPut: put.httpPut })
@@ -614,16 +640,15 @@ test('场景14 重试父任务保存只重发状态、绝不再次删除任务',
 
   await ctx.batchDelete()
   assert.equal(del.calls.length, 1, '删除已发生一次')
-  assert.equal(ctx.failedSaves.value.has(70), true)
+  assert.equal(ctx.findTask(70).status, 'done', '父状态以服务端确认结果同步')
+  assert.equal(ctx.pendingSaves.has(70), false, '没有待保存的父状态补丁')
+  assert.equal(ctx.failedSaves.value.has(70), false, '没有未保存徽标')
 
-  ctx.retrySave(70) // 用户点击「未保存」徽标重试
+  ctx.retrySave(70) // 即便用户触发重试，也必须是无害 no-op
   await settle()
 
-  assert.equal(del.calls.length, 1, '重试状态保存不得再次删除任务')
-  assert.equal(put.calls.length, 2, '状态保存重发一次')
-  assert.equal(server.get(70).status, 2, '重试后父状态落库')
-  assert.equal(ctx.pendingSaves.has(70), false)
-  assert.equal(ctx.failedSaves.value.has(70), false, '保存成功后徽标清除')
+  assert.equal(del.calls.length, 1, '绝不再次删除任务')
+  assert.equal(put.calls.length, 0, '没有可重发的状态保存（零 PUT）')
 })
 
 /* ════════ 15–16：保存缓存与草稿 ════════ */
@@ -1167,12 +1192,22 @@ for (const mode of ['单条', '批量']) {
       apiRow(5, {status:1}), apiRow(6, {parentId:5,status:2})]
     const server = makeServer(rows)
     const put = makePut(server)
-    const {ctx} = harness({server, httpDelete: makeDelete(server).httpDelete, httpPut: put.httpPut})
+    // B2：受影响祖先（2、1 逐级完成）由服务端删除事务派生并随 VO 返回，前端零 PUT
+    const del = makeDelete(server, () => 'ok', {
+      affected: (id) => (id === 4
+        ? [{ id: 2, status: 2, progress: 100, finishTime: '2026-12-13T12:00:00' },
+           { id: 1, status: 2, progress: 100, finishTime: '2026-12-13T12:00:00' }]
+        : []),
+    })
+    const {ctx} = harness({server, httpDelete: del.httpDelete, httpPut: put.httpPut})
     await ctx.loadTasks()
     await start(ctx, ctx.findTask(4))
-    assert.deepEqual(put.calls.map(c => c.body.id).sort(), [1,2])
+    assert.equal(put.calls.length, 0, 'B2：受影响祖先由服务端派生，前端零 PUT')
+    assert.equal(ctx.findTask(2).status, 'done', '受影响祖先 2 已完成（服务端确认）')
+    assert.equal(ctx.findTask(1).status, 'done', '受影响祖先 1 已完成（服务端确认）')
     assert.equal(server.get(5).status, 1)
-    assert.equal(ctx.findTask(5).status, 'doing')
+    assert.equal(ctx.findTask(5).status, 'doing', '无关分支手动状态保留')
+    assert.equal(ctx.findTask(6).status, 'done', '无关分支子任务不变')
   })
 
   test(mode + '：超时时任务已迁移，原范围更新且新范围完整可见', async () => {

@@ -16,7 +16,8 @@
     "test:logs": "node --test scripts/test-log-drawer.mjs",
     "test:home": "node --test scripts/test-home-trend.mjs",
     "test:delete": "node --test scripts/test-batch-delete.mjs",
-    "test": "npm run test:focus && npm run test:scope && npm run test:save && npm run test:logs && npm run test:home && npm run test:delete",
+    "test:completion": "node --test scripts/test-completion.mjs",
+    "test": "npm run test:focus && npm run test:scope && npm run test:save && npm run test:logs && npm run test:home && npm run test:delete && npm run test:completion",
     "preview": "vite preview"
   },
   "dependencies": {

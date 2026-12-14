@@ -12,6 +12,8 @@ mvn '-Dtest=TaskServiceTest,TaskTreeLocksGuardTest,InsightServiceTest' '-DargLin
 
 `TaskTreeConcurrencyTest` 是同套环境变量与容器方案下的并发验收测试（随机库名前缀 `worktrace_tree_test_`，同样结束即删）。它用 CountDownLatch + Mapper 调用点暂停把并发交错钉死在危险窗口，共 10 个场景：新增子任务×整树迁移、不同层级新增×迁移、同树两次迁移、新增子任务×删父、不同用户/不同树隔离（收集前窗口）、**同用户与不同用户的无关树在「后代收集完成、未 UPDATE」窗口的新增不被阻塞**（依赖事务的 READ_COMMITTED：范围锁定读不加间隙锁，锁不泄漏到无关任务树）、**INSERT 阶段人为制造锁等待 → 明确 429 且无残留**、锁等待超时显式 429、删除中途失败整树回滚。每个场景都断言无孤儿任务、无跨用户父子、无父子范围不一致；等待原因由 `performance_schema.data_lock_waits` 条件轮询确认（不是固定 sleep）。三组阴性对照已验证测试非空跑：去掉行锁 → 4 个互斥场景失败；去掉 RC 隔离（回退 RR）→ 两个无关树场景失败（间隙锁卡 5s）；去掉 INSERT 的 guard → INSERT 场景失败（漏成非 429）。
 
+`TaskCompletionTest` 是同套环境变量下的 B2 统一完成逻辑测试（**36 项**，随机库名前缀 `worktrace_completion_test_`，同样结束即删；`WT_SCOPE_MYSQL_TEST` 门控，默认跳过）。它用真实 MyBatis Mapper + Spring 事务代理 + 真实锁验证 `setCompletion`/`update`/`create`/`delete` 的单事务树派生，**不是 mock-mapper 模拟**——完成时间、最终状态、回滚与并发都查真实库回读。覆盖：叶子完成/取消（进度 100↔0、finishTime 打戳/置 NULL）、最后一个子任务完成→父自动完成、取消子任务→已完成父回退（进行中、进度=子任务均值封顶 99、finishTime 清空）、父完成向后代级联（已盖章的旧完成时间不被覆盖）、3/8/50/510 层链双向完成与取消（50 层验证显式栈遍历无栈溢出）、重复完成零写入（finishTime 不变）、再次完成盖新时间、已完成父新增未完成子→回退、删除最后一个未完成子任务→父完成（VO 断言 affected）、删除后剩余子集为空→**不**误完成、无关任务树零写入、手动 待办/进行中/延期 状态保留、普通字段更新不重算树（updateCount==1）、他用户 404、异常跨范围关联 400 与隔离、自环与祖先环限时不挂死、完成中途失败与新增中途失败整树回滚、并发 ×6（兄弟完成、完成×取消、完成×新增、完成×删除、完成×迁移、完成×改标题，用 Mapper 调用点暂停把交错钉死在锁窗口）、快速 完成→取消→完成、父先子后幂等、50 层大树性能（断言 SQL ≤15 且 <3s，`B2_METRICS completion50 sql=9 elapsedMs=58 affectedRows=50`）。测试 harness 显式设置 `local-cache-scope=STATEMENT`——与 `application.yml` 一致，避免 MyBatis 会话级一级缓存让同事务派生读命中加锁前陈旧值（该配置是 B2 并发正确性的必要条件）。
+
 `ReportPromptDepthTest` 是同套环境变量下的 A5/A6 报告链路测试（随机库名前缀 `worktrace_prompt_test_`，同样结束即删）。它经反射调用 `buildPrompt`（5 参同步入口与 6 参带取消的 SSE 入口）——同步与 SSE 共用的数据准备+渲染全链路（统计聚合 → 骨架 → 批量结构索引 → 容器/不可达内存判定 → 决策遍历 → 明细分批 → 跟进分批 → **三阶段预算规划（成本测算 → 关键任务身份预留/公平分配 → 跟进全局公平选择 → 按实际渲染成本分配详情 → 只渲染保留项）** → 终检），不是独立遍历工具的单测；只生成 Prompt，不调用真实付费模型。SQL 计数用 **CountingDataSource**（DataSource 代理，统计准备期间任务+跟进+聚合全部语句并按类别输出，测试数据初始化不计入）；600/1032/700/10000 主性能场景**预热 1 次 + 重复 3 次取中位数与最大值**。**38 个场景**，分四组：
 
 - **A5 保留（14）**：八层链（最深层任务/详情/跟进各一次、父先子后）、日期范围+祖先骨架成链、公司/个人与跨用户隔离（含跨用户父级→孤儿根）、自环+二环限时并披露层级异常、分页重复行注入（索引按 id 去重、同 id 只渲染一次）、50 层链缩进封顶与 `[第N层][父级:T#]`、600 条超预算（省略精确 570、查询上限）、32 条含被剪子任务（精确 2、禁报 1）、82 条未完成（精确 2）、混合多层被剪子树分桶精确、单自环独任务披露、三节点环+正常树、链式 vs 兄弟 Prompt 必须不同、1032 层全量渲染（**预算充足口径**：反射抬高 `promptInputBudgetDaily`，查询 ≤30、prep+build <3s）。
@@ -42,7 +44,7 @@ $env:WT_SCOPE_MYSQL_TEST='1'
 $env:WT_SCOPE_MYSQL_PORT='13316'
 $env:WT_SCOPE_MYSQL_PASSWORD='worktrace_scope_test_only'
 try {
-    mvn '-Dtest=TaskServiceTest,TaskScopeTransactionTest,TaskTreeConcurrencyTest,TaskTreeLocksGuardTest,InsightServiceTest,ReportPromptDepthTest,PromptEstimateTest,ReportContextBudgetTest,ReportSseFlowTest' '-DargLine=-Djdk.net.URLClassPath.disableClassPathURLCheck=true' test
+    mvn '-Dtest=TaskServiceTest,TaskScopeTransactionTest,TaskTreeConcurrencyTest,TaskTreeLocksGuardTest,TaskCompletionTest,InsightServiceTest,ReportPromptDepthTest,PromptEstimateTest,ReportContextBudgetTest,ReportSseFlowTest' '-DargLine=-Djdk.net.URLClassPath.disableClassPathURLCheck=true' test
 } finally {
     Remove-Item Env:WT_SCOPE_MYSQL_PASSWORD,Env:WT_SCOPE_MYSQL_PORT,Env:WT_SCOPE_MYSQL_TEST -ErrorAction SilentlyContinue
     docker stop worktrace-scope-test

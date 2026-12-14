@@ -1,4 +1,4 @@
-import { httpGet, ApiError } from './request'
+import { httpGet, httpPut, ApiError } from './request'
 
 /** 任务范围：COMPANY 公司任务 / PERSONAL 个人任务（缺省 COMPANY，后端同口径） */
 export type TaskScope = 'COMPANY' | 'PERSONAL'
@@ -104,4 +104,29 @@ export async function fetchAllTaskRows(scope: TaskScope = SCOPE_COMPANY): Promis
     console.info(`任务游标分页拉全量完成：共 ${byId.size} 条`)
   }
   return [...byId.values()]
+}
+
+/** B2：完成类操作确认结果中的单个受影响任务（服务端最终值） */
+export interface AffectedTask {
+  id: number
+  status: number // 0待办 1进行中 2已完成 3已延期
+  progress: number
+  finishTime: string | null // null = 完成时间已清空
+}
+
+/** B2：完成/取消完成接口（及删除接口）的受影响任务确认结果 */
+export interface CompletionResult {
+  taskId: number
+  completed: boolean | null // 删除接口为 null
+  affectedCount: number
+  affectedTasks: AffectedTask[]
+}
+
+/**
+ * B2 统一完成/取消完成入口（PUT /api/tasks/{id}/completion）——
+ * 首页勾选、任务管理勾选、批量完成、状态下拉选已完成、进度拖满 100 共用同一服务端规则：
+ * 级联整棵子树 + 逐级派生祖先；状态/进度/完成时间全部由服务端计算并随响应确认。
+ */
+export function setCompletion(id: number, completed: boolean): Promise<CompletionResult> {
+  return httpPut<CompletionResult>(`/tasks/${id}/completion`, { completed })
 }

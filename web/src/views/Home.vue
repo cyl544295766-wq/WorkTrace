@@ -19,7 +19,15 @@ import {
   TrendCharts,
   VideoPlay,
 } from '@element-plus/icons-vue'
-import { fetchAllTaskRows, SCOPE_COMPANY, SCOPE_OPTIONS, scopeLabel, type TaskScope } from '@/api/tasks'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  fetchAllTaskRows,
+  SCOPE_COMPANY,
+  SCOPE_OPTIONS,
+  scopeLabel,
+  setCompletion,
+  type TaskScope,
+} from '@/api/tasks'
 import { isInsightCurrent, type AiInsight } from '@/api/insights'
 import { buildFocusTasks } from '@/utils/focusTasks'
 import { createLatestGuard } from '@/utils/latestRequest'
@@ -52,6 +60,7 @@ interface HomeTask {
   id: number
   title: string
   status: number // 0待办 1进行中 2已完成 3已延期
+  parentId: number | null // B2：级联影响面统计（完成父任务前确认未完成后代数）
   priority: number
   planDate: string | null // YYYY-MM-DD
   isKey: number | null // 重点标记 1=重点（任务管理「设重点」） 0=普通
@@ -559,15 +568,59 @@ watch([tasks, rangeDays], () => {
 /* ── 未完成重点任务：按紧急程度、日期、优先级、ID 排序，最多展示 3 条 ── */
 const focusTasks = computed(() => buildFocusTasks(tasks.value, dateKey(now.value)))
 const completingKeyIds = ref(new Set<number>())
+
+/** B2：统计某任务全部后代中未完成的数量（显式栈遍历，深树不溢出；完成前确认影响面用） */
+function countUnfinishedDescendants(row: HomeTask, all: readonly HomeTask[]): number {
+  const childrenOf = new Map<number, HomeTask[]>()
+  for (const t of all) {
+    if (t.parentId == null) continue
+    const list = childrenOf.get(t.parentId)
+    if (list) list.push(t)
+    else childrenOf.set(t.parentId, [t])
+  }
+  let count = 0
+  const seen = new Set<number>([row.id])
+  const stack: HomeTask[] = [...(childrenOf.get(row.id) ?? [])]
+  while (stack.length) {
+    const cur = stack.pop() as HomeTask
+    if (seen.has(cur.id)) continue
+    seen.add(cur.id)
+    if (cur.status !== 2) count++
+    for (const kid of childrenOf.get(cur.id) ?? []) stack.push(kid)
+  }
+  return count
+}
+
+/**
+ * 今日聚焦勾选完成（B2）：调用统一服务端完成接口（级联子树 + 祖先派生，重点标记保留），
+ * 影响多个未完成子任务时先确认；成功后回读刷新今日聚焦/统计/走势/分布/洞察数据源，
+ * 已完成重点任务移除并自动补位；回读失败明确区分「保存成功、刷新失败」。
+ */
 async function toggleKeyRow(row: HomeTask): Promise<void> {
-  if (completingKeyIds.value.has(row.id)) return
+  if (completingKeyIds.value.has(row.id)) return // 防重复点击
   completingKeyIds.value.add(row.id)
   try {
-    // 只提交完成状态；进度与完成时间由服务端派生，重点标记保留。
-    await httpPut('/tasks', { id: row.id, status: 2 })
-    await loadTasks() // 成功回读后过滤已完成项，后续任务自动补位
+    const unfinished = countUnfinishedDescendants(row, tasks.value)
+    if (unfinished > 0) {
+      try {
+        await ElMessageBox.confirm(
+          `完成「${row.title || '未命名任务'}」将同时完成其 ${unfinished} 个未完成子任务，是否继续？`,
+          '完成任务',
+          { type: 'warning', confirmButtonText: '完成', cancelButtonText: '取消' },
+        )
+      } catch {
+        return // 用户取消：不发请求
+      }
+    }
+    await setCompletion(row.id, true) // 统一完成语义；失败由 request.ts 提示，原行保留可重试
+    await loadTasks() // 成功回读：聚焦列表/统计/走势/分布/洞察数据源全部随 tasks 刷新
+    if (loadFailed.value) {
+      // 区分「保存成功、刷新失败」：完成已生效，不得提示完成失败
+      ElMessage.warning('任务已完成，但列表刷新失败，请稍后重试')
+    }
+    // 洞察旧文案由 isInsightCurrent 按新任务数据自动失效 → 回退本地规则兜底（不展示过期 AI 文案）
   } catch {
-    // 请求失败时保留原行，错误已由 request.ts 提示。
+    // 请求失败：保留原行可重试；错误已由 request.ts 提示
   } finally {
     completingKeyIds.value.delete(row.id)
   }

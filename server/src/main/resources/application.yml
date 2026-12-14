@@ -55,6 +55,10 @@ mybatis-plus:
   mapper-locations: classpath*:/mapper/**/*.xml
   configuration:
     map-underscore-to-camel-case: true
+    # B2：关闭会话级一级缓存（默认 SESSION 会在同一事务内命中「加锁前」的陈旧读——
+    # 祖先链复读、更新回读等场景曾因它读到并发提交前的旧状态）。STATEMENT = 每条语句直读库，
+    # 消除事务内陈旧快照；本项目单事务内极少重复同 SQL，性能影响可忽略。
+    local-cache-scope: STATEMENT
   global-config:
     banner: false
     db-config:

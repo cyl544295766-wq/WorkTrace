@@ -115,21 +115,22 @@ test('离开后再返回同一范围，旧创建响应从服务端回读，不�
   assert.equal(ctx.editing.value, null)
 })
 
-test('创建后的父进度保存期间切换范围，旧回调不得恢复旧任务的选中和标题编辑', async () => {
-  const saving = deferred()
-  const started = deferred()
+test('创建响应晚于范围切换返回，旧回调不得恢复旧任务的选中和标题编辑', async () => {
+  // B2 适配：addTask 不再回写父状态（服务端同事务派生），挂起点改为在途的创建请求本身。
+  // 业务目的一致——旧范围的创建回调不得在切换后抢占新范围的选中/编辑状态。
+  const request = deferred()
   const { ctx } = harness({
-    persist: () => { started.resolve(); return saving.promise },
-    fetchRows: async () => [row(20, 'PERSONAL')],
+    post: () => request.promise,
+    fetchRows: async scope => scope === 'PERSONAL' ? [row(20, 'PERSONAL')] : [],
   })
   const adding = ctx.addTask(null)
-  await started.promise
-  await ctx.switchScope('PERSONAL')
-  saving.resolve()
+  await ctx.switchScope('PERSONAL') // 切走时创建请求仍在途
+  request.resolve(row(11, 'COMPANY')) // 旧范围的创建此刻才返回
   await adding
-  assert.equal(ctx.tasks.value[0].id, 20)
-  assert.equal(ctx.selectedId.value, null)
-  assert.equal(ctx.editing.value, null)
+  assert.equal(ctx.tasks.value[0].id, 20, '新范围列表不被旧创建响应污染')
+  assert.equal(ctx.selectedId.value, null, '旧回调不得恢复选中')
+  assert.equal(ctx.editing.value, null, '旧回调不得恢复编辑态')
+  assert.equal(ctx.tasks.value.some(item => item.id === 11), false, '旧范围任务不得插入新范围')
 })
 
 test('切换时立即清除旧范围任务、单行选中和批量选择，不等待新列表返回', async () => {

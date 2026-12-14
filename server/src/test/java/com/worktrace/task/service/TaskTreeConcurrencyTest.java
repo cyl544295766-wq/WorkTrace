@@ -99,6 +99,8 @@ class TaskTreeConcurrencyTest {
                 """);
         MybatisConfiguration configuration = new MybatisConfiguration();
         configuration.setMapUnderscoreToCamelCase(true);
+        // 与生产 application.yml 一致：关闭会话级一级缓存（B2，杜绝同事务内陈旧读）
+        configuration.setLocalCacheScope(org.apache.ibatis.session.LocalCacheScope.STATEMENT);
         MybatisSqlSessionFactoryBean factory = new MybatisSqlSessionFactoryBean();
         factory.setDataSource(dataSource);
         factory.setConfiguration(configuration);
@@ -255,7 +257,7 @@ class TaskTreeConcurrencyTest {
 
         // 删除钉在「已锁树、已收集后代、DELETE 尚未执行」的窗口
         pauseBefore = "delete";
-        Op<Boolean> deleted = Op.start(() -> service.delete(USER_A, 10L));
+        Op<Boolean> deleted = Op.start(() -> service.delete(USER_A, 10L) != null); // B2: delete 返回受影响确认 VO
         assertTrue(pauseReached.await(WAIT_SECONDS, TimeUnit.SECONDS), "删除未到达 DELETE 暂停点");
 
         Op<BizTask> created = Op.start(() -> service.create(USER_A, createReq(11L, null)));

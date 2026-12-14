@@ -16,6 +16,9 @@ const names = [
   // 真实调用方 / 恢复路径
   'loadTasks', 'flushPendingEdit', 'switchScope', 'commitField', 'toggleDone',
   'syncParents', 'setLeaf', 'findTask', 'buildTree', 'fromApi',
+  // B2 统一完成链（toggleDone / commitField 状态分支的真实实现）
+  'runCompletion', 'applyAffectedTasks', 'fromApiStatus',
+  'verifyCompletionOutcome', 'applyChainFromRows', 'apiErrorCode',
 ]
 const declarations = names.map(name => {
   const node = ast.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name)
@@ -98,7 +101,7 @@ function makePut(server, { failWhen } = {}) {
   return { calls, httpPut }
 }
 
-function harness({ rows = [], httpPut, fetchRows } = {}) {
+function harness({ rows = [], httpPut, fetchRows, complete } = {}) {
   const messages = { success: [], warning: [], error: [] }
   const ElMessage = {
     success: m => messages.success.push(m),
@@ -107,9 +110,16 @@ function harness({ rows = [], httpPut, fetchRows } = {}) {
     info: m => messages.warning.push(m),
   }
   const fetchCalls = []
+  const completionCalls = []
+  // B2 统一完成接口 mock：可由用例注入以精确控制完成结果与时机
+  const setCompletion = complete
+    ?? (async (id, completed) => {
+      completionCalls.push({ id, completed })
+      return { taskId: id, completed, affectedCount: 0, affectedTasks: [] }
+    })
   const ctx = vm.createContext({
     console, ElMessage,
-    scopeVersion: 0, confirmedSaveVersion: 0,
+    scopeVersion: 0, confirmedSaveVersion: 0, disposed: false,
     loadGuard: createLatestGuard(), scopeSwitchGuard: createLatestGuard(),
     taskScope: { value: 'COMPANY' },
     tasks: { value: rows },
@@ -122,6 +132,8 @@ function harness({ rows = [], httpPut, fetchRows } = {}) {
     failedSaves: { value: new Set() },
     pendingSaves: new Map(), saveChains: new Map(), rowDepth: new Map(),
     sessionDeletedIds: new Set(), // B1：loadTasks 过滤已确认删除的墓碑 id
+    batchDeleting: { value: false }, batchCompleting: { value: false },
+    completingIds: new Set(), completionQueues: new Map(), setCompletion,
     STATUS_TO_API: { todo: 0, doing: 1, done: 2, delayed: 3 },
     PRIORITY_TO_API: { low: 1, medium: 2, high: 3 },
     httpPut,
@@ -132,7 +144,7 @@ function harness({ rows = [], httpPut, fetchRows } = {}) {
     clearSelection: () => { ctx.selectedRows.value = [] },
   })
   vm.runInContext(code, ctx)
-  return { ctx, messages, fetchCalls }
+  return { ctx, messages, fetchCalls, completionCalls }
 }
 
 test('同一任务：先改标题再改优先级，旧请求未完成时新请求排队，两项最终都保存', async () => {
@@ -236,19 +248,23 @@ test('前一次保存失败：后一次修改仍待保存，失败字段不丢�
   assert.equal(ctx.failedSaves.value.size, 0, '全部保存成功后徽标清除')
 })
 
-test('后一次保存失败：页面不得提示全部成功（toggleDone 真实路径）', async () => {
+test('后一次保存失败：页面不得提示全部成功（字段保存真实路径）', async () => {
+  // B2 适配：完成操作已改走统一服务端完成接口（其失败语义由 test:completion 覆盖）；
+  // 本用例保留原业务断言于仍走 persistDiff 的字段保存路径——本地意图保留、不误报成功、
+  // 打「未保存」徽标、不整页重载、服务端保持原值。
   const server = makeServer({ 1: { title: '任务1', status: 0, progress: 0 } })
   const { httpPut } = makePut(server, { failWhen: () => true })
   const t = row(1)
   const { ctx, messages, fetchCalls } = harness({ rows: [t], httpPut })
 
-  await ctx.toggleDone(t, true)
-  assert.equal(t.status, 'done', '本地意图保留（用户看到的状态不被回滚）')
+  await ctx.commitField(t, 'title', '失败标题')
+  assert.equal(t.title, '失败标题', '本地意图保留（用户看到的内容不被回滚）')
   assert.equal(messages.success.length, 0, '保存失败不得误报全部成功')
   assert.equal(messages.warning.length, 1, '必须明确提示有修改未保存')
   assert.equal(ctx.failedSaves.value.has(1), true, '失败行必须有「未保存」徽标')
+  assert.equal(ctx.pendingSaves.get(1)?.title, '失败标题', '失败字段不得丢失')
   assert.equal(fetchCalls.length, 0, '失败不整页重载')
-  assert.equal(server.store[1].status, 0, '服务端保持原值')
+  assert.equal(server.store[1].title, '任务1', '服务端保持原值')
 })
 
 test('保存在途时切换范围（成功返回）：旧回调不得改新范围列表/选中/编辑状态', async () => {
@@ -332,7 +348,10 @@ test('回读列表时保留未保存草稿，「未保存」点击可重试', as
   assert.ok(fetchCalls.length >= 1)
 })
 
-test('父子派生多行保存：子成功父失败 → 只标父未保存，重试后恢复一致', async () => {
+test('多行保存部分失败：只标失败行未保存，重试后恢复一致', async () => {
+  // B2 适配：完成类父子派生已由服务端原子完成（不再有「父状态单独保存失败」）；
+  // 本用例保留原业务核心——同一轮多行保存部分失败时只标失败行、成功行不标、
+  // 失败字段保留可重试、不整页重载、重试后与服务端一致。
   const parent = row(10, { title: '父任务' })
   const child = row(11, { parentId: 10, title: '子任务' })
   parent.children.push(child)
@@ -343,20 +362,22 @@ test('父子派生多行保存：子成功父失败 → 只标父未保存，重
   const { calls, httpPut } = makePut(server, { failWhen: (body, index) => body.id === 10 && index === 0 })
   const { ctx, messages, fetchCalls } = harness({ rows: [parent], httpPut })
 
-  const saving = ctx.commitField(child, 'status', 'done')
+  // 先发父、后发子：父的第一条保存失败（与原用例同一失败注入）
+  const savingParent = ctx.commitField(parent, 'title', '父任务改')
+  const savingChild = ctx.commitField(child, 'title', '子任务改')
   await settle()
-  assert.equal(calls.length, 2, '父（派生）与子（本行）是不同任务，应并发发出')
+  assert.equal(calls.length, 2, '父与子是不同任务，应并发发出')
   const byId = Object.fromEntries(calls.map(c => [c.body.id, c]))
   byId[11].resolve()
-  await saving
+  await Promise.all([savingParent, savingChild])
   await settle()
 
-  assert.equal(server.store[11].status, 2, '子任务保存成功')
-  assert.equal(server.store[10].status, 0, '父任务保存失败，服务端保持原值')
-  assert.equal(parent.status, 'done', '视图保留派生结果（不被失败回滚）')
+  assert.equal(server.store[11].title, '子任务改', '子任务保存成功')
+  assert.equal(server.store[10].title, '父任务', '父任务保存失败，服务端保持原值')
+  assert.equal(parent.title, '父任务改', '视图保留本地编辑（不被失败回滚）')
   assert.equal(ctx.failedSaves.value.has(10), true, '失败的父任务行标记未保存')
   assert.equal(ctx.failedSaves.value.has(11), false, '成功的子任务行不标记')
-  assert.equal(ctx.pendingSaves.get(10)?.status, 'done', '父任务待保存字段保留')
+  assert.equal(ctx.pendingSaves.get(10)?.title, '父任务改', '父任务待保存字段保留')
   assert.equal(fetchCalls.length, 0, '部分失败不得整页重载')
   assert.equal(messages.warning.length, 1, '部分失败必须明确反馈')
   assert.equal(messages.success.length, 0, '不得误报全部成功')
@@ -367,7 +388,7 @@ test('父子派生多行保存：子成功父失败 → 只标父未保存，重
   assert.ok(retry, '重试应发出父任务保存')
   retry.resolve()
   await settle()
-  assert.equal(server.store[10].status, 2, '重试后父子状态与服务端一致')
+  assert.equal(server.store[10].title, '父任务改', '重试后父子字段与服务端一致')
   assert.equal(ctx.failedSaves.value.size, 0)
   assert.equal(ctx.pendingSaves.size, 0)
 })
@@ -471,7 +492,14 @@ test('重新回读期间再次保存成功：持续拒绝旧快照，并保留�
   const reads = [deferred(), deferred(), deferred()]
   let readIndex = 0
   const t = row(1)
-  const { ctx } = harness({ rows: [t], httpPut, fetchRows: () => reads[readIndex++].promise })
+  const completionDeferred = deferred()
+  const { ctx, completionCalls } = harness({
+    rows: [t], httpPut, fetchRows: () => reads[readIndex++].promise,
+    complete: (id, completed) => {
+      completionCalls.push({ id, completed })
+      return completionDeferred.promise
+    },
+  })
   const loading = ctx.loadTasks()
   const first = ctx.commitField(t, 'title', '新标题')
   await settle()
@@ -481,20 +509,27 @@ test('重新回读期间再次保存成功：持续拒绝旧快照，并保留�
   await settle()
   assert.equal(readIndex, 2)
 
-  const second = ctx.toggleDone(t, true)
+  // B2：完成走统一完成接口（不再 PUT /tasks），返回受影响确认结果
+  const doneAt = '2026-12-13T10:30:00'
+  const completing = ctx.toggleDone(t, true)
   await settle()
-  calls[1].resolve()
-  await second
-  reads[1].resolve([apiRow(1, { title: '新标题', status: 0, finishTime: null })])
+  assert.equal(completionCalls.length, 1, '完成必须调用统一完成接口')
+  assert.equal(completionCalls[0].completed, true)
+  completionDeferred.resolve({
+    taskId: 1, completed: true, affectedCount: 1,
+    affectedTasks: [{ id: 1, status: 2, progress: 100, finishTime: doneAt }],
+  })
+  await completing
+  reads[1].resolve([apiRow(1, { title: '新标题', status: 0, finishTime: null })]) // 完成前的旧快照
   await settle()
   assert.equal(readIndex, 3, '第二次成功写入同样使正在读取的快照失效')
   assert.equal(ctx.tasks.value[0].status, 'done')
-  assert.equal(ctx.tasks.value[0].finishTime, server.store[1].finishTime)
-  reads[2].resolve([apiRow(1, { ...server.store[1] })])
+  assert.equal(ctx.tasks.value[0].finishTime, doneAt, '完成时间来自服务端确认结果')
+  reads[2].resolve([apiRow(1, { title: '新标题', status: 2, progress: 100, finishTime: doneAt })])
   await loading
   assert.equal(ctx.tasks.value[0].status, 'done')
   assert.equal(ctx.tasks.value[0].progress, 100)
-  assert.equal(ctx.tasks.value[0].finishTime, server.store[1].finishTime)
+  assert.equal(ctx.tasks.value[0].finishTime, doneAt)
 })
 
 test('重新回读时仍有更新的保存排队：服务端确认值不得冲掉后续草稿', async () => {

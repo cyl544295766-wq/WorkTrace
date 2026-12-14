@@ -3,6 +3,8 @@ package com.worktrace.task.web;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.worktrace.auth.dto.LoginUser;
 import com.worktrace.common.api.Result;
+import com.worktrace.task.dto.TaskCompletionReq;
+import com.worktrace.task.dto.TaskCompletionVO;
 import com.worktrace.task.dto.TaskCreateReq;
 import com.worktrace.task.dto.TaskPageReq;
 import com.worktrace.task.dto.TaskScopeMigrateVO;
@@ -36,9 +38,10 @@ import java.time.LocalDateTime;
  * 这里再判空一次兜底（未登录返回 401）。
  *
  * <ul>
- *   <li>POST   /api/tasks              —— 新增（范围缺省 COMPANY；子任务继承父范围）</li>
- *   <li>DELETE /api/tasks/{id}         —— 删除（级联后代）</li>
- *   <li>PUT    /api/tasks              —— 更新（部分更新，不改范围）</li>
+ *   <li>POST   /api/tasks              —— 新增（范围缺省 COMPANY；子任务继承父范围；父状态同事务派生）</li>
+ *   <li>DELETE /api/tasks/{id}         —— 删除（级联后代；返回受影响父状态确认结果）</li>
+ *   <li>PUT    /api/tasks              —— 更新（部分更新，不改范围；状态迁移走统一完成语义）</li>
+ *   <li>PUT    /api/tasks/{id}/completion —— 完成/取消完成（B2 统一入口：级联子树 + 祖先派生）</li>
  *   <li>PUT    /api/tasks/{id}/scope   —— 范围迁移（整棵子树，事务一致）</li>
  *   <li>GET    /api/tasks/page         —— 分页查询（范围 + status + 日期，页码钳 1-1000）</li>
  *   <li>GET    /api/tasks/scroll       —— 游标分页（keyset，无页码上限，前端拉全量用）</li>
@@ -69,17 +72,35 @@ public class TaskController {
         return Result.ok(taskService.create(user.getId(), req));
     }
 
-    /** DELETE /api/tasks/{id} 删除任务（仅本人） */
+    /** DELETE /api/tasks/{id} 删除任务（仅本人）；返回受影响父状态确认结果（B2 同事务派生） */
     @DeleteMapping("/{id}")
-    public Result<Void> delete(@PathVariable Long id, HttpSession session) {
+    public Result<TaskCompletionVO> delete(@PathVariable Long id, HttpSession session) {
         LoginUser user = currentUser(session);
         if (user == null) {
             return Result.fail(Result.UNAUTHORIZED, "未登录或会话已过期");
         }
-        if (!taskService.delete(user.getId(), id)) {
+        TaskCompletionVO vo = taskService.delete(user.getId(), id);
+        if (vo == null) {
             return Result.fail(404, "任务不存在或无权操作");
         }
-        return Result.ok();
+        return Result.ok(vo);
+    }
+
+    /**
+     * PUT /api/tasks/{id}/completion 完成 / 取消完成（B2 统一入口）。
+     * 首页勾选、任务管理勾选、批量完成、状态下拉选已完成、进度拖满 100 共用同一套服务端规则：
+     * 级联整棵子树 + 逐级派生祖先；状态/进度/完成时间全部服务端计算。
+     * 任务不存在或非本人 → 404（由全局异常处理器统一返回）。
+     */
+    @PutMapping("/{id}/completion")
+    public Result<TaskCompletionVO> completion(@PathVariable Long id,
+                                               @Valid @RequestBody TaskCompletionReq req,
+                                               HttpSession session) {
+        LoginUser user = currentUser(session);
+        if (user == null) {
+            return Result.fail(Result.UNAUTHORIZED, "未登录或会话已过期");
+        }
+        return Result.ok(taskService.setCompletion(user.getId(), id, req.completed()));
     }
 
     /** PUT /api/tasks 更新任务（部分更新，仅本人） */

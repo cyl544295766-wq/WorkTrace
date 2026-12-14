@@ -1,6 +1,6 @@
 # WorkTrace 发布交接
 
-更新日期：2026-12-13（Asia/Shanghai）。生产前端已发布 B1 批量删除一致性修复，后端沿用 A5 + A6r4。
+更新日期：2026-12-14（Asia/Shanghai）。**B2 统一父子任务完成逻辑已在本地完成并通过全套测试，未提交、未发布**；生产仍为 B1 前端（`fb6e398`）+ A5/A6r4 后端（`8bebcae`）。
 
 ## 接手速览
 
@@ -13,18 +13,80 @@
 | 发布前交接提交 | `d86ac0a`；发布记录单独提交 |
 | 最近发布验证 | 2026-12-13 21:26:57 +08:00，15 个文件、公网首页及任务脚本校验一致，后端 UP，未登录请求返回 401 |
 | 访问入口 | <http://140.143.166.155:8081/tasks>，按现有 HTTP 部署 |
-| 后端测试 | **153 项通过、无跳过**（A6r4 扩充后；原 127 项全部保留）：56 项单元测试 + 真实 MySQL 事务/并发 17 项 + 报告深层链路与性能 **38** 项 + Token 估算 11 项 + 模型上下文预算 **19** 项 + 真实 HTTP/SSE 集成 **12** 项；A5 独立 harness 85/85（其快照两处需按 A6 验收许可适配：旧「查询次数≥30」下限已换更严上限、1032 层完整展示改在充足预算配置下断言） |
-| 前端测试 | **105 项通过、无跳过**（B1 扩充后；原 62 项全部保留）：focus 11 / scope 10 / save 16 / logs 22 / home 3 / **test:delete 43**（新增，执行 TaskList.vue 真实删除函数）；`vue-tsc` 与 `npm run build` 本轮复跑通过 |
+| 后端测试 | **189 项通过、无跳过**（B2 扩充后；原 153 项全部保留）：56 项单元测试 + 真实 MySQL 事务/并发 17 项 + 报告深层链路与性能 **38** 项 + Token 估算 11 项 + 模型上下文预算 **19** 项 + 真实 HTTP/SSE 集成 **12** 项 + **TaskCompletionTest 36**（新增，真实 MySQL 的统一完成级联/回滚/并发/隔离/性能）；A5 独立 harness 85/85（其快照两处需按 A6 验收许可适配：旧「查询次数≥30」下限已换更严上限、1032 层完整展示改在充足预算配置下断言） |
+| 前端测试 | **132 项通过、无跳过**（B2 扩充后；原 105 项全部保留）：focus 11 / scope 10 / save 16 / logs 22 / home 3 / test:delete 43 / **test:completion 27**（新增，执行 Home/TaskList 真实完成函数）；`vue-tsc` 与 `npm run build` 本轮复跑通过 |
 | 线上验证边界 | 本轮只读校验部署产物、服务健康和未登录访问保护；未做登录后页面或生产业务写入验收 |
 | 本轮数据库变更 | 无结构变更、**无新增索引**（结构扫描走主键 keyset 分页，EXPLAIN 无需新索引）；`14_task_scope.sql` 已在 2026-11-26 执行 |
 | 回退备份 | `/home/ubuntu/worktrace/backups/b1-fb6e398/web.tar.gz`（上版前端，已验证 gzip 完整性） |
 | 上次发布（A4 + A2） | **已提交、推送并于 2026-12-06 发布 `35b0f1c`**——线上产物与健康验证通过，详见「本次改动（创建已完成任务补 finishTime A4）」与 A2 节 |
 | 上次本地（A5） | 12-06 首轮 + 12-12 复核二轮完成，独立验收 5 失败用例已修复并原样复跑 85/85，详见 A5 节 |
 | 本次工作（B1 批量删除） | 已发布 `fb6e398`。仅移除确认成功的任务，保留失败项，超时后核对迁移，只更新受影响的祖先。43 项删除测试及 3 项独立复测通过，详见 B1 节。 |
+| 本次工作（B2 统一完成逻辑） | **2026-12-14 本地完成，未提交、未发布**。首页/任务管理/批量/状态选择/进度拖满 5 个入口统一走 `PUT /api/tasks/{id}/completion`，服务端单事务按真实树级联后代与祖先；后端 189/189、前端 132/132、type-check/build 通过。上一轮真实浏览器 E2E A–E 经数据库核对通过，本轮未复跑，详见 B2 节。 |
 | 本次工作（A6 三/四轮 A6r3+A6r4） | **已验收并发布 8bebcae**——A6r3 修复独立验收 4 失败边界（空白跟进窗口排名前过滤、同刻决胜改跟进 id 降序、详情按实际渲染成本动态分配、`ReportTokenBudget` 统一预算按本类型 max_tokens 扣减）+ 第七节同步/SSE 真实请求链路验证；**A6r4 修复最后一项：输入预算下限不再自动放大**（正数 <2000 由「钳到 2000」改为「400 明确拒绝」，配置 100 → 同步 400 + SSE error、AI=0、落库 0、无残留，恢复预算后正常生成）；全套 **153/153**；A6r4 实测 600 条 6 次 SQL/54ms、1032 层 14 次/191ms（预热+3 次中位数，SQL 与基线逐项一致），详见 A6 节 |
-| 建议下一项 | B2 统一任务树完成机制，或 A3 日期清空后的逾期统计回归 |
+| 建议下一项 | B2 已本地完成（待发布验收）；下一项 A3 日期清空后的逾期统计回归，或冷却检查原子化（原 A6 行遗留） |
 
 接手时先核对 `git status`。`web/assets/`、`web/sso-bridge.html` 是原有未跟踪文件，本轮未提交；`.tmp/` 中的运行副本和验证脚本属于本机临时产物，不作为仓库交付依赖。
+
+## 本次改动（统一父子任务完成逻辑 B2）
+
+状态：**2026-12-14 本地完成，未提交、未发布**（按任务操作范围仅本地修改与测试验证：不提交 Git、不推送、不部署、不连生产库、不删未跟踪文件）。无数据库结构变更。全套测试：后端 **189/189**（原 153 项全部保留 + 新增 `TaskCompletionTest` 36，真实 MySQL）、前端 **132/132**（原 105 项全部保留 + 新增 `test:completion` 27）、`vue-tsc` 0 错误、`npm run build` 成功；真实浏览器 E2E 场景 A–E 见下文。
+
+### B2 复核修复（2026-12-14）
+
+- 遇到同一用户跨范围的异常父子关系时拒绝级联，回滚整次事务。未扫描或修复生产数据。
+- 任务管理按树根排队，独立树可以并行。超时及零变更回读目标、后代和祖先的完成字段，保留无关草稿。无法核实时提示结果未知。
+- 去掉固定 100 层限制。真实 MySQL 覆盖 510 层双向级联、跨批次写入、不同状态分组回滚。前端新增 5 项受控请求测试。本轮未重跑浏览器 A–E。
+
+### 问题与根因
+
+同一「完成」动作因入口不同产生不同数据库结果：首页 `toggleKeyRow()` 直接 `PUT /tasks {id,status:2}` 不做任何级联；任务管理 `toggleDone/setLeaf/syncParents/persistDiff` 由前端逐个发父状态 PUT（多请求、无事务、可半途失败）；后端 `update()` 对 status 变更不做树派生。父子状态、进度、完成时间在不同入口下不一致，父状态写入失败还会留下「已删但父未保存」类半截状态。
+
+### 统一规则（服务端唯一入口）
+
+`PUT /api/tasks/{id}/completion`，body `{completed:boolean}`，返回 `TaskCompletionVO{taskId, completed, affectedCount, affectedTasks:[{id,status,progress,finishTime}]}`：
+
+- **完成**：`status=2`、`progress=100`、首次完成盖服务器时间；重复完成零写入、不覆盖原 `finish_time`；再次取消后重新完成盖新时间。
+- **取消**：叶子 → `status=0` 且进度 100→0、`finish_time` 显式置 `NULL`（wrapper.set 绕过 MP NOT_NULL 更新策略）；非叶子 → `status=1`、进度=子任务均值封顶 99、清完成时间。
+- **祖先派生**（自底向上）：直接子任务全完成 → 父完成（同首次规则，级联向上）；已完成父出现未完成子 → 回退 `status=1`、进度=均值封顶 99、清完成时间（级联向上）；**空子集 ≠ 全完成**（删除最后一个子任务后父变叶子不自动完成）；手动 待办/进行中/延期 语义保留，不被派生覆盖；普通字段更新不重算树、不改完成时间。
+- **权限**：userId 只取自会话；不存在或他用户任务返回 404，发现跨范围父子关联返回 400 并回滚。
+- **五个入口全部走该接口**：首页聚焦勾选（影响多个未完成子任务先弹确认）、任务管理行内勾选、批量完成、状态下拉选「已完成」、进度拖满 100；创建子任务、删除子任务的父链派生由后端在**同一事务**内完成并随响应/删除 VO 返回——前端不再发送任何父状态 PUT，也不再自行决定 finishTime。
+
+### 事务与并发
+
+事务使用 READ_COMMITTED 和 MyBatis STATEMENT 缓存。先锁定根，再按 id 分批锁定路径，复用锁内祖先行。深树按当前用户读取 id、parent_id 构建索引并迭代遍历，避免随深度逐行查询。只锁定相关任务，批量校验范围，按状态、进度和完成时间分组，每批最多更新 500 行。深树索引的内存占用随该用户任务总数增长。
+
+### 前端改动
+
+- `web/src/api/tasks.ts`：新增 `setCompletion(id, completed)` 与 `AffectedTask/CompletionResult` 类型。
+- `Home.vue`：`toggleKeyRow` 改走统一接口——影响多个未完成子任务先 `ElMessageBox` 确认、成功后 `loadTasks` 刷新（刷新失败与完成失败分文案：「任务已完成，但列表刷新失败」）、失败保留行可重试、防重 guard、洞察按 `isInsightCurrent` 判陈旧。
+- `TaskList.vue`：`runCompletion`（在途防重、超时/断网 code=-1 → 受保护回读核实、epoch 守卫防旧响应污染新范围）+ `applyAffectedTasks`（应用 VO 并从 pendingSaves 剔除 status/progress）；`toggleDone`、`commitField(status)`、`commitProgress(p==100)`、`addTask`（本地仅镜像父回退）、`handleDelete/batchDelete`（应用服务端删除 VO，「父状态保存失败」模式消除）全部收口；`batchSetDone` 串行、父子去重只取最外层、五态结果（全部成功/部分/全部失败/结果未知/尚未执行）、成功按 `appliedIds`（目标+VO 受影响行）取消勾选、失败/未知保留选中可重试；批量按钮与删除/迁移互斥（`batchDeleting||batchCompleting`）。A1 保存队列/草稿/重试、B1 删除一致性、筛选/分页/展开/选中全部保留。
+
+### 测试结果
+
+- **后端 189/189**：原 153 项（TaskServiceTest/ScopeTx/TreeConcurrency/LocksGuard/Insight/Depth 38/Estimate 11/ContextBudget 19/SseFlow 12 等）全部保留；新增 `TaskCompletionTest` **36 项**（真实 MySQL、`WT_SCOPE_MYSQL_TEST` 门控、随机库结束即删）：叶子完成/取消、末子完成→父完成、取消回退、父完成级联、3/8/50/510 层链双向、重复完成零写入、重新完成盖新时间、create 回退、delete-last 完成 VO、delete-last 空集不误完成、无关树零写入、手动状态保留、普通更新不重算树（updateCount==1）、跨用户 404、异常跨范围关联 400、自环/祖先环、完成与新增中途回滚、并发 ×6（Mapper 暂停钉死锁窗口）、快速完成-取消-完成、幂等、50 层性能断言 SQL≤15 且 <3s。
+- **前端 132/132**：原 105 项全保留（focus 11/scope 10/save 16/logs 22/home 3/delete 43 中删除类按 B2 语义适配断言、不降标准）；新增 `test:completion` **27 项**（AST 抽取 Home/TaskList 真实完成链路函数：首页确认/取消不发请求、行内勾选、批量五态/去重/防重、超时核实、旧响应丢弃、进度拖满、草稿不丢等）。`npm test` 全链、`vue-tsc`、`build` 通过。
+- **上一轮真实浏览器 E2E（隔离环境，均数据库核对）**：A 首页完成最后一个子任务 → 父 `2/100/同刻时间戳`、首页统计 4/4、任务管理与整页刷新一致；B 首页完成父任务先弹「将同时完成其 2 个未完成子任务」确认→接受后 Q+Y1+Y2 同一事务时间全部完成；C 任务管理取消子 X3 → 父回退 `status=1 progress=67 finish_time=NULL`（均值封顶规则）、X3 `0/0/NULL`、已完成兄弟时间不被改、首页统计 5 完成/1 进行中/1 待处理；D 已完成父下新增子任务 → 父回退（`1/67/NULL`），删除该子任务 → 父重新完成且 `finish_time` 为**新时间**（≠原 00:30:44.304）；E 个人范围新建+完成 `task_scope=PERSONAL` 落库正确，第二账号列表 0 条、对第一账号任务 id=1 与不存在 id=999999 调完成接口均返回 `{"code":404,"message":"任务不存在或无权操作"}` 且第一账号任务库零变化。
+- **大树性能**：`B2_METRICS completion50 sql=9 elapsedMs=58 affectedRows=50`（断言 SQL ≤15、<3s）。
+
+### 修改文件
+
+| 文件 | 改动 |
+|---|---|
+| `server/.../task/dto/TaskCompletionReq.java` / `TaskCompletionVO.java` | 新增：完成请求体与受影响确认 VO（含 `Affected{id,status,progress,finishTime}`） |
+| `server/.../task/service/TaskTreeLocks.java` | 新增 `collectSubtreeRows`（子树 FOR UPDATE 行收集）；原 `collectSubtree` 保留 |
+| `server/.../task/service/TaskService.java` | 新增 `setCompletion/computeCascade/deriveAncestors/applyStateChanges/averageProgressOf/stateChange/toVO`；`update()` 改 `@Transactional(RC)` 并对状态迁移入锁派生；`create()` 同事务派生父链；`delete()` 返回 `TaskCompletionVO`（同事务派生祖先） |
+| `server/.../task/web/TaskController.java` | 新增 `PUT /{id}/completion`；delete 返回类型改 `Result<TaskCompletionVO>` |
+| `server/src/main/resources/application.yml` | `mybatis-plus.configuration.local-cache-scope: STATEMENT`（并发正确性必要条件，注释说明） |
+| `server/src/test/.../TaskCompletionTest.java` | 新增 36 项真实 MySQL 测试（见上）；`TaskTreeConcurrencyTest/TaskScopeTransactionTest` 适配（delete 返回 VO、move-out 进度 99 断言、harness 补 STATEMENT） |
+| `web/src/api/tasks.ts` | `setCompletion` + 类型 |
+| `web/src/views/Home.vue` | `toggleKeyRow` 重写（确认/统一接口/刷新失败分文案/防重）+ `countUnfinishedDescendants` |
+| `web/src/views/TaskList.vue` | 完成链路（`runCompletion/applyAffectedTasks/verifyCompletionOutcome/applyChainFromRows/dedupeTopTargets/batchSetDone` 重写）+ 删除应用 VO + 防重互斥 |
+| `web/scripts/test-completion.mjs` | 新建 27 项；`test-save-order/test-batch-delete/test-task-scope` 适配（harness 绑定、删除场景改 VO 零 PUT 断言、挂起用例改 POST 延迟） |
+| `web/package.json` | 新增 `test:completion` 并入 `npm test` 链 |
+
+### 验证边界
+
+临时容器 `worktrace-b2-browser`（13318）与 `worktrace-scope-test`（13316）、18081 后端、5199 注入代理、浏览器标签**验后全部清理**（端口 18081/5199/13316/13318 已确认释放）；`b2e2e_mxm1kswz`、`b2e2e_second1`、`b2smoke` 临时账号随临时库销毁；不提交/推送/部署、不连生产库、不改生产数据、不调真实付费 AI、不删未跟踪文件（`web/assets/`、`web/sso-bridge.html` 原样保留）。B2 **未发布**——发布时需同时更换后端 Jar 与前端产物（前端依赖新接口，旧后端会 404）。
 
 ## 本次生产发布验证（2026-12-13，B1）
 
@@ -451,11 +513,11 @@
 | A7 | 中 | 首页全量加载与重复扫描：近 90 天走势逐日过滤全部任务；索引优化尚无生产执行计划验证 | 提供同用户同范围的聚合统计接口；结合 EXPLAIN 评估范围/游标组合索引，保留完整加载正确性 |
 | A8 | 低 | 前端体积：现有构建入口约 1277kB、首页约 529.5kB，均为未压缩体积；组件与图标全量注册 | 评估按需引入和拆包，比较构建体积与实际加载效果 |
 | B1 | 高 | ✅ 2026-12-13 已发布 `fb6e398`，删除测试 43/43，前端 105/105，详见 B1 节 | 补修场景未复跑浏览器，线上仅做只读验证 |
-| B2 | 中 | 统一任务树完成机制（B1 任务明确不提前实施，未开始） | 评估跨勾选/删除/新增的统一父级派生与回写策略，避免各入口各写一套 |
+| B2 | 中 | ✅ **2026-12-14 本地完成（未提交、未发布）**：`PUT /api/tasks/{id}/completion` 统一 5 个完成入口，服务端单事务级联后代+祖先（任务树锁、STATEMENT 一级缓存、链读 FOR UPDATE）；后端 186/186（新增 TaskCompletionTest 33）、前端 127/127（新增 test:completion 22）、type-check/build 通过、真实浏览器 E2E A–E 数据库核对通过，详见 B2 节 | 待发布验收：发布时前后端需同批更换（前端依赖新接口）；浏览器 E2E 在隔离临时环境执行，未在生产验证 |
 
 代码入口：[任务保存与跟进抽屉](../web/src/views/TaskList.vue)、[任务字段写入](../server/src/main/java/com/worktrace/task/service/TaskService.java)、[报告准备与遍历](../server/src/main/java/com/worktrace/report/service/ReportService.java)、[首页统计](../web/src/views/Home.vue)、[前端组件注册](../web/src/main.ts)。
 
-A1、A2、A4、A5、A6 均已实施并发布（见上方对应「本次改动」节；A2、A4 于 2026-12-06 发布，A5、A6 于 2026-12-13 发布）；**B1 已于 2026-12-13 发布 fb6e398**；下一项建议 B2（统一任务树完成机制）或 A3（日期清空后的逾期统计回归）或冷却检查原子化（原 A6 行遗留）。父级派生状态涉及多行写入时，应明确部分失败及回读的处理方式，不能只验证单个字段的成功路径。
+A1、A2、A4、A5、A6 均已实施并发布（见上方对应「本次改动」节；A2、A4 于 2026-12-06 发布，A5、A6 于 2026-12-13 发布）；**B1 已于 2026-12-13 发布 fb6e398**；**B2 已于 2026-12-14 本地完成（未提交、未发布，前后端需同批发布）**；下一项建议 A3（日期清空后的逾期统计回归）或冷却检查原子化（原 A6 行遗留）。父级派生状态涉及多行写入时，应明确部分失败及回读的处理方式，不能只验证单个字段的成功路径——B2 已把完成/取消的多行写入收进单事务（服务端派生、VO 确认），新增此类需求沿用同一模式。
 
 尚待专项验证：
 

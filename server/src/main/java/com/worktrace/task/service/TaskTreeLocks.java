@@ -15,6 +15,10 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import com.worktrace.task.TaskScope;
 import java.util.Set;
 
 /**
@@ -57,7 +61,7 @@ import java.util.Set;
  *       通用 500。非锁冲突的异常（如唯一键冲突）不满足识别条件，原样抛出、语义不变。</li>
  * </ol>
  *
- * <p><b>使用约定</b>：{@link #lockTree} / {@link #collectSubtree} 必须在
+ * <p><b>使用约定</b>：{@link #lockTree} / {@link #collectSubtreeRows} 必须在
  * {@code @Transactional(isolation = READ_COMMITTED)} 方法内调用（行锁随事务提交/回滚自动释放，
  * 不存在手工释放漏掉的问题）；新方法若不走 {@link #lockTree}，也要先 {@link #prepareSession}
  * 再执行可能等待的语句，并把该语句包进 {@link #guard}。
@@ -70,8 +74,7 @@ public class TaskTreeLocks {
     /** 行锁等待上限（秒）：超时 → 429 明确提示，不静默、不挂死前端 */
     public static final int LOCK_WAIT_SECONDS = 5;
 
-    /** 沿父链向上探测的最大层数：超过视为数据异常（正常任务树远小于此值） */
-    private static final int MAX_DEPTH = 100;
+    static final int BATCH_SIZE = 500;
 
     /** 并发冲突统一提示（1205 等待超时 / 1213 死锁都用它） */
     public static final String CONFLICT_MESSAGE = "任务正在被其他操作修改，请稍后重试";
@@ -108,11 +111,17 @@ public class TaskTreeLocks {
      * 否则行锁随语句结束立即释放，且范围扫描会按 RR 加出泄漏到无关树的间隙锁。
      */
     public BizTask lockTree(Long userId, Long startId) {
+        List<BizTask> path = lockPath(userId, startId);
+        return path.isEmpty() ? null : path.get(0);
+    }
+
+    /** 锚点优先、路径按 id 锁定，返回从起点到根的当前行，供同事务祖先派生复用。 */
+    List<BizTask> lockPath(Long userId, Long startId) {
         prepareSession();
         return guard(() -> {
             Hint hint = walkUp(userId, startId);
             if (hint == null) {
-                return null;
+                return List.of();
             }
             // ① 先抢顶层（锚点）行锁：同树所有结构写操作在此互斥
             BizTask anchorRow = mapper.selectOne(Wrappers.<BizTask>lambdaQuery()
@@ -121,70 +130,87 @@ public class TaskTreeLocks {
                     .last("FOR UPDATE"));
             if (anchorRow == null) {
                 // 顶层刚被并发删除：其删除必然连带起点（删除必整棵子树），起点不可能幸存
-                return null;
+                return List.of();
             }
             if (hint.pathIds().size() == 1) {
                 // 起点即锚点：上面这次锁定读就是起点的当前读
-                return anchorRow;
+                return List.of(anchorRow);
             }
             // ② 再按 id 升序锁定整条祖先路径（当前读复核，锁序稳定）
-            List<BizTask> rows = mapper.selectList(Wrappers.<BizTask>lambdaQuery()
-                    .eq(BizTask::getUserId, userId)
-                    .in(BizTask::getId, hint.pathIds())
-                    .orderByAsc(BizTask::getId)
-                    .last("FOR UPDATE"));
-            BizTask startRow = null;
-            for (BizTask row : rows) {
-                if (row.getId().equals(startId)) {
-                    startRow = row;
-                    break;
-                }
-            }
-            if (startRow == null) {
-                return null; // 起点在加锁前的窗口里被删 → 按各操作语义处理
-            }
+            Map<Long, BizTask> rows = lockedRows(userId, hint.pathIds());
+            if (!rows.containsKey(startId)) return List.of();
             if (rows.size() != hint.pathIds().size()) {
-                // 起点活着但祖先链缺行：协议下不应发生（删除必连带后代），属脏数据 → 明确拒绝
-                throw new BizException(Result.BAD_REQUEST,
-                        "任务层级数据异常：祖先链不完整，请检查父子关系");
+                throw new BizException(Result.BAD_REQUEST, "任务层级数据异常：祖先链不完整");
             }
-            return startRow;
+            List<BizTask> path = hint.pathIds().stream().map(rows::get).toList();
+            for (BizTask row : path) requireSameScope(anchorRow, row);
+            return path;
         });
     }
 
-    /**
-     * 锁内逐层收集从 {@code fromId} 起的整棵子树 id（含 fromId 本身）。
-     * 用锁定读逐层推进：读到的是加锁时刻的最新已提交子树，且后代行已被 X 锁，
-     * 后续 UPDATE/DELETE 不会再与并发操作抢锁。Set 去重防脏数据成环死循环。
-     *
-     * <p><b>间隙锁说明</b>：该查询走 {@code idx_biz_task_parent} 非唯一索引范围扫描——
-     * 在 RR 下会加 next-key/间隙锁，锁范围会盖到索引里相邻的无关任务树条目，把无关树的
-     * INSERT 卡到超时（实测缺口）。事务固定 READ_COMMITTED 后，锁定读/范围扫描只锁读到的
-     * 记录、不加间隙锁，锁范围严格限定在本树行内；同时 RC 保证读到的就是最新已提交数据，
-     * 不会因隔离级别降低而读到旧快照。
-     *
-     * <p>必须在 {@code @Transactional(isolation = READ_COMMITTED)} 且已 {@link #lockTree} 之后调用。
-     */
-    public Set<Long> collectSubtree(Long userId, Long fromId) {
+    static void requireSameScope(BizTask parent, BizTask child) {
+        if (!TaskScope.normalize(parent.getTaskScope()).equals(TaskScope.normalize(child.getTaskScope()))) {
+            throw new BizException(Result.BAD_REQUEST, "任务层级数据异常：父子任务范围不一致");
+        }
+    }
+
+    private Map<Long, BizTask> lockedRows(Long userId, List<Long> ids) {
+        List<Long> sorted = ids.stream().sorted().toList();
+        Map<Long, BizTask> rows = new LinkedHashMap<>();
+        for (int i = 0; i < sorted.size(); i += BATCH_SIZE) {
+            List<Long> batch = sorted.subList(i, Math.min(i + BATCH_SIZE, sorted.size()));
+            for (BizTask row : mapper.selectList(Wrappers.<BizTask>lambdaQuery()
+                    .eq(BizTask::getUserId, userId).in(BizTask::getId, batch)
+                    .orderByAsc(BizTask::getId).last("FOR UPDATE"))) {
+                rows.put(row.getId(), row);
+            }
+        }
+        return rows;
+    }
+
+    // 深树才读当前用户的轻量边索引。仅用于定位，状态与范围始终取自锁内当前读。
+    private List<BizTask> edges(Long userId) {
+        return mapper.selectList(Wrappers.<BizTask>lambdaQuery()
+                .select(BizTask::getId, BizTask::getParentId).eq(BizTask::getUserId, userId));
+    }
+
+    /** 锁内按层收集，深树转为内存遍历 + 分批锁定，避免每一层都要往返数据库。 */
+    public Map<Long, BizTask> collectSubtreeRows(Long userId, Long fromId, BizTask startRow) {
         return guard(() -> {
-            Set<Long> ids = new HashSet<>();
-            ids.add(fromId);
-            Deque<Long> frontier = new ArrayDeque<>();
-            frontier.add(fromId);
-            while (!frontier.isEmpty()) {
-                List<BizTask> children = mapper.selectList(Wrappers.<BizTask>lambdaQuery()
-                        .eq(BizTask::getUserId, userId)
-                        .in(BizTask::getParentId, frontier)
-                        .orderByAsc(BizTask::getId)
-                        .last("FOR UPDATE"));
-                frontier.clear(); // 逐层推进：下一轮只查本轮新发现的孩子
-                for (BizTask child : children) {
-                    if (ids.add(child.getId())) {
-                        frontier.add(child.getId());
+            Map<Long, BizTask> rows = new LinkedHashMap<>();
+            rows.put(fromId, startRow);
+            List<Long> frontier = List.of(fromId);
+            for (int level = 0; level < 3 && !frontier.isEmpty(); level++) {
+                List<Long> next = new ArrayList<>();
+                for (int i = 0; i < frontier.size(); i += BATCH_SIZE) {
+                    List<Long> batch = frontier.subList(i, Math.min(i + BATCH_SIZE, frontier.size()));
+                    for (BizTask child : mapper.selectList(Wrappers.<BizTask>lambdaQuery()
+                            .eq(BizTask::getUserId, userId).in(BizTask::getParentId, batch)
+                            .orderByAsc(BizTask::getId).last("FOR UPDATE"))) {
+                        requireSameScope(startRow, child);
+                        if (rows.putIfAbsent(child.getId(), child) == null) next.add(child.getId());
                     }
                 }
+                frontier = next;
             }
-            return ids;
+            if (!frontier.isEmpty()) {
+                Map<Long, List<Long>> children = new HashMap<>();
+                for (BizTask edge : edges(userId)) {
+                    children.computeIfAbsent(edge.getParentId(), k -> new ArrayList<>()).add(edge.getId());
+                }
+                Deque<Long> queue = new ArrayDeque<>(frontier);
+                Set<Long> remaining = new HashSet<>();
+                while (!queue.isEmpty()) {
+                    for (Long id : children.getOrDefault(queue.remove(), List.of())) {
+                        if (!rows.containsKey(id) && remaining.add(id)) queue.add(id);
+                    }
+                }
+                Map<Long, BizTask> deep = lockedRows(userId, new ArrayList<>(remaining));
+                if (deep.size() != remaining.size()) throw new BizException(429, CONFLICT_MESSAGE);
+                for (BizTask child : deep.values()) requireSameScope(startRow, child);
+                rows.putAll(deep);
+            }
+            return rows;
         });
     }
 
@@ -219,10 +245,14 @@ public class TaskTreeLocks {
         List<Long> path = new ArrayList<>();
         Set<Long> seen = new HashSet<>();
         Long cur = startId;
-        while (path.size() <= MAX_DEPTH) {
-            BizTask row = mapper.selectOne(Wrappers.<BizTask>lambdaQuery()
-                    .eq(BizTask::getUserId, userId)
-                    .eq(BizTask::getId, cur));
+        Map<Long, BizTask> index = null;
+        while (true) {
+            if (path.size() == 3) {
+                index = new HashMap<>();
+                for (BizTask edge : edges(userId)) index.put(edge.getId(), edge);
+            }
+            BizTask row = index == null ? mapper.selectOne(Wrappers.<BizTask>lambdaQuery()
+                    .eq(BizTask::getUserId, userId).eq(BizTask::getId, cur)) : index.get(cur);
             if (row == null) {
                 if (path.isEmpty()) {
                     return null; // 起点不存在或非本人
@@ -245,8 +275,6 @@ public class TaskTreeLocks {
             }
             cur = row.getParentId();
         }
-        throw new BizException(Result.BAD_REQUEST,
-                "任务层级过深（超过 " + MAX_DEPTH + " 层），无法定位顶层任务");
     }
 
     /** 父链探测结果：自底向上的路径 id + 应加锁的锚点 id */
