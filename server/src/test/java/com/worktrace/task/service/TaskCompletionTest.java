@@ -218,11 +218,11 @@ class TaskCompletionTest {
     }
 
     private static TaskUpdateReq statusReq(long id, Integer status) {
-        return new TaskUpdateReq(id, null, null, status, null, null, null, null, null, null, null, null);
+        return new TaskUpdateReq(id, null, null, status, null, null, null, null, null, null, null);
     }
 
     private static TaskCreateReq createReq(Long parentId, Integer status) {
-        return new TaskCreateReq("new-child", null, status, null, null, null, null,
+        return new TaskCreateReq("new-child", null, status, null, null, null,
                 parentId, null, null, null);
     }
 
@@ -531,8 +531,7 @@ class TaskCompletionTest {
                 "SELECT update_time FROM biz_task WHERE id=11", LocalDateTime.class);
         updateCount.set(0);
 
-        service.update(USER, new TaskUpdateReq(10L, "改标题", null, null, null, null,
-                null, null, null, null, null, null));
+        service.update(USER, new TaskUpdateReq(10L, "改标题", null, null, null, null, null, null, null, null, null));
 
         assertEquals("改标题", row(10).getTitle());
         assertEquals(1, updateCount.get(), "普通字段更新只允许 1 条 UPDATE（不写任务树）");
@@ -809,7 +808,7 @@ class TaskCompletionTest {
 
         // 普通字段更新不抢树锁，但会在目标行的行锁上等待（完成持锁期间不得丢更新）
         Op<BizTask> edited = Op.start(() -> service.update(USER,
-                new TaskUpdateReq(10L, "并发新标题", null, null, null, null, null, null, null, null, null, null)));
+                new TaskUpdateReq(10L, "并发新标题", null, null, null, null, null, null, null, null, null)));
         assertFalse(edited.done.await(400, TimeUnit.MILLISECONDS), "行级更新必须等待完成操作释放行锁");
 
         pauseResume.countDown();

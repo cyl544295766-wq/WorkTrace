@@ -11,7 +11,7 @@ const source = readFileSync(new URL('../src/views/TaskList.vue', import.meta.url
 const ast = ts.createSourceFile('TaskList.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
 const names = [
   // 保存协调核心
-  'savedFields', 'snapshot', 'changedFields', 'persistDiff', 'enqueueSave', 'flushTaskSave',
+  'completedInRange', 'savedFields', 'snapshot', 'changedFields', 'persistDiff', 'enqueueSave', 'flushTaskSave',
   'buildUpdateBody', 'retrySave', 'reapplyPendingSaves',
   // 真实调用方 / 恢复路径
   'loadTasks', 'flushPendingEdit', 'switchScope', 'commitField', 'toggleDone',
@@ -49,7 +49,7 @@ async function settle(rounds = 20) {
 function row(id, over = {}) {
   return {
     id, title: `任务${id}`, category: 'FEATURE', status: 'todo', priority: 'medium',
-    progress: 0, planDate: '', hours: 0, parentId: null, isKey: 0,
+    progress: 0, hours: 0, parentId: null, isKey: 0,
     taskScope: 'COMPANY', finishTime: '', children: [], ...over,
   }
 }
@@ -57,7 +57,7 @@ function row(id, over = {}) {
 /** 服务端行（ApiTask 形状，供 loadTasks 回读） */
 function apiRow(id, over = {}) {
   return {
-    id, title: '服务端标题', status: 0, priority: 2, progress: 0, planDate: null,
+    id, title: '服务端标题', status: 0, priority: 2, progress: 0,
     actualHours: null, parentId: null, category: 'FEATURE', isKey: 0,
     taskScope: 'COMPANY', finishTime: null, ...over,
   }
@@ -68,10 +68,9 @@ function makeServer(initial = {}) {
   const store = structuredClone(initial)
   const apply = (body) => {
     const s = store[body.id] ?? (store[body.id] = {})
-    for (const key of ['title', 'category', 'status', 'priority', 'progress', 'planDate', 'actualHours', 'isKey']) {
+    for (const key of ['title', 'category', 'status', 'priority', 'progress', 'actualHours', 'isKey']) {
       if (Object.hasOwn(body, key)) s[key] = body[key]
     }
-    if (Array.isArray(body.clearFields) && body.clearFields.includes('planDate')) s.planDate = null
     s.finishTime = s.status === 2 ? '2026-12-03T10:00:00' : null
     return s
   }
@@ -234,12 +233,12 @@ test('前一次保存失败：后一次修改仍待保存，失败字段不丢�
   assert.equal(fetchCalls.length, 0)
 
   // 再次编辑触发重试：失败字段与新修改合并为一次补丁发出
-  const p3 = ctx.commitField(t, 'planDate', '2026-12-10')
+  const p3 = ctx.commitField(t, 'category', 'BUG')
   await settle()
   assert.equal(calls.length, 3)
   assert.equal(calls[2].body.title, '失败标题', '重发必须带上此前失败的字段')
   assert.equal(calls[2].body.priority, 3, '重发必须带上仍待保存的后一次修改')
-  assert.equal(calls[2].body.planDate, '2026-12-10')
+  assert.equal(calls[2].body.category, 'BUG')
   calls[2].resolve()
   await p3
   assert.equal(server.store[1].title, '失败标题')
@@ -444,20 +443,6 @@ test('保存在途时重新加载列表：在途字段先落回视图，确认�
   assert.equal(ctx.failedSaves.value.size, 0)
 })
 
-test('清空计划日期提交 clearFields（与「未提交」语义区分）', async () => {
-  const server = makeServer({ 1: { title: '任务1', planDate: '2026-12-01' } })
-  const { calls, httpPut } = makePut(server)
-  const t = row(1, { planDate: '2026-12-01' })
-  const { ctx } = harness({ rows: [t], httpPut })
-
-  const p = ctx.commitField(t, 'planDate', '')
-  await settle()
-  assert.equal(calls[0].body.planDate, null)
-  assert.deepEqual([...calls[0].body.clearFields], ['planDate'], '清空必须显式声明 clearFields')
-  calls[0].resolve()
-  await p
-  assert.equal(server.store[1].planDate, null, '服务端按 clearFields 清成 NULL')
-})
 
 test('列表读取晚于保存确认：丢弃旧快照并重新回读，已保存标题不回退', async () => {
   const server = makeServer({ 1: { title: '旧标题' } })
@@ -597,3 +582,13 @@ for (const outcome of ['成功', '失败']) {
     assert.equal(fetchCalls.length, 3, '过期回读不得继续发请求')
   })
 }
+
+test('完成时间筛选包含边界，未完成父任务下的子任务可独立命中', () => {
+  const { ctx } = harness({ rows: [] })
+  const child = row(2, { status: 'done', finishTime: '2026-12-16T23:59:59', parentId: 1 })
+  const roots = [row(1, { children: [child] }), row(3, { status: 'done', finishTime: '2026-12-17T00:00:00' })]
+  const result = ctx.completedInRange(roots, ['2026-12-16','2026-12-16'])
+  assert.equal(result.length, 1)
+  assert.equal(result[0], child)
+  assert.equal(roots[0].children[0], child)
+})

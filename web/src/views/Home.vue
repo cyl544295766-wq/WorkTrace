@@ -62,7 +62,6 @@ interface HomeTask {
   status: number // 0待办 1进行中 2已完成 3已延期
   parentId: number | null // B2：级联影响面统计（完成父任务前确认未完成后代数）
   priority: number
-  planDate: string | null // YYYY-MM-DD
   isKey: number | null // 重点标记 1=重点（任务管理「设重点」） 0=普通
   createTime: string | null // ISO LocalDateTime
   finishTime: string | null // ISO LocalDateTime，完成时间由后端派生
@@ -565,8 +564,14 @@ watch([tasks, rangeDays], () => {
   renderDonut()
 })
 
-/* ── 未完成重点任务：按紧急程度、日期、优先级、ID 排序，最多展示 3 条 ── */
-const focusTasks = computed(() => buildFocusTasks(tasks.value, dateKey(now.value)))
+/* ── 未完成重点任务：按优先级、ID 展示全部 ── */
+const collapsedFocus = ref(new Set<number>())
+const focusTasks = computed(() => buildFocusTasks(tasks.value, collapsedFocus.value))
+function toggleBranch(id: number) {
+  const collapsed = collapsedFocus.value
+  if (collapsed.has(id)) collapsed.delete(id)
+  else collapsed.add(id)
+}
 const completingKeyIds = ref(new Set<number>())
 
 /** B2：统计某任务全部后代中未完成的数量（显式栈遍历，深树不溢出；完成前确认影响面用） */
@@ -594,10 +599,10 @@ function countUnfinishedDescendants(row: HomeTask, all: readonly HomeTask[]): nu
 /**
  * 今日聚焦勾选完成（B2）：调用统一服务端完成接口（级联子树 + 祖先派生，重点标记保留），
  * 影响多个未完成子任务时先确认；成功后回读刷新今日聚焦/统计/走势/分布/洞察数据源，
- * 已完成重点任务移除并自动补位；回读失败明确区分「保存成功、刷新失败」。
+ * 已完成重点入口移除，树内已完成子任务仅供查看；回读失败明确区分「保存成功、刷新失败」。
  */
 async function toggleKeyRow(row: HomeTask): Promise<void> {
-  if (completingKeyIds.value.has(row.id)) return // 防重复点击
+  if (row.status === 2 || completingKeyIds.value.has(row.id)) return // 防重复点击
   completingKeyIds.value.add(row.id)
   try {
     const unfinished = countUnfinishedDescendants(row, tasks.value)
@@ -636,11 +641,8 @@ const STATUS_TAG: Record<number, { label: string; cls: string }> = {
  * 本地规则兜底直接使用当前任务生成事实；快照不匹配或网络失败时不显示旧文案 ── */
 const fallbackInsight = computed(() => {
   const t = total.value
-  const today = dateKey(now.value)
-  const overdue = tasks.value.filter((row) => row.status !== 2 && row.planDate && row.planDate < today).length
   const highPending = tasks.value.filter((row) => row.status !== 2 && row.priority === 3).length
   let facts = `共${t}项，已完成${done.value}项，未完成${t - done.value}项。`
-  if (overdue) facts += `逾期${overdue}项。`
   if (highPending) facts += `高优未完成${highPending}项。`
   if (t === 0) {
     return {
@@ -658,25 +660,17 @@ const fallbackInsight = computed(() => {
       source: 'RULES' as const,
     }
   }
-  if (overdue) {
-    return {
-      headline: '优先处理逾期任务',
-      para: `${facts}先核对逾期原因，再安排后续工作。`,
-      advice: '核对逾期事项并明确处理计划',
-      source: 'RULES' as const,
-    }
-  }
   if (highPending) {
     return {
       headline: '关注高优先级任务',
-      para: `${facts}优先推进高优任务，并为临近到期事项预留时间。`,
+      para: `${facts}优先推进高优任务，及时记录进展。`,
       advice: '先推进高优任务，再安排其他事项',
       source: 'RULES' as const,
     }
   }
   return {
     headline: '按优先级稳步推进',
-    para: `${facts}根据截止日期和实际进度安排后续工作。`,
+    para: `${facts}根据优先级和实际进度安排后续工作。`,
     advice: '确认待办事项的下一步行动',
     source: 'RULES' as const,
   }
@@ -932,23 +926,36 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
           <div>
             <h2 class="card__title"><span class="title-bar" />今日聚焦</h2>
             <p v-if="!loadFailed" class="focus-counts" aria-live="polite">
-              <strong>{{ focusTasks.unfinished }}</strong> 项未完成 · 重点总数 {{ focusTasks.total }} 项
+              <strong>{{ focusTasks.unfinished }}</strong> 项重点未完成 · 重点总数 {{ focusTasks.total }} 项
             </p>
           </div>
           <RouterLink class="card__more" to="/tasks">查看全部 →</RouterLink>
         </div>
         <div class="focus-card__body">
           <div v-if="focusTasks.items.length" class="task-columns" aria-hidden="true">
-            <span>重点任务</span><span>状态</span><span>计划与到期</span>
+            <span>重点任务</span><span>状态</span>
           </div>
           <ul v-if="focusTasks.items.length" class="today__list">
             <li
               v-for="row in focusTasks.items"
               :key="row.id"
               class="today__row"
-              :class="`today__row--${row.deadline.tone}`"
+              :class="{ 'is-child': row.depth > 0, 'is-finished': row.status === 2 }"
+              :style="{ '--level': Math.min(row.depth, 8) }"
             >
               <button
+                v-if="row.hasChildren"
+                class="branch-toggle"
+                type="button"
+                :aria-expanded="!collapsedFocus.has(row.id)"
+                :aria-label="(collapsedFocus.has(row.id) ? '展开' : '收起') + row.title + '的子任务'"
+                @click="toggleBranch(row.id)"
+              >›</button>
+              <span v-if="row.status === 2" class="check checked" aria-label="已完成">
+                <el-icon><Check /></el-icon>
+              </span>
+              <button
+                v-else
                 type="button"
                 class="check"
                 :disabled="completingKeyIds.has(row.id)"
@@ -956,20 +963,20 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
                 :aria-label="`将“${row.title}”标记为已完成`"
                 @click="toggleKeyRow(row)"
               />
-              <span class="title" :title="row.title" @click="router.push('/tasks')">{{ row.title }}</span>
+              <div class="focus-name">
+                <RouterLink class="title" :title="row.title" to="/tasks">
+                  <span v-if="row.depth > 0 && row.isKey === 1" class="key-star" aria-label="重点">★</span>
+                  {{ row.title }}
+                </RouterLink>
+                <time v-if="row.status === 2 && row.finishTime" :datetime="row.finishTime">
+                  完成于 {{ row.finishTime.slice(0, 16).replace('T', ' ') }}
+                </time>
+              </div>
               <span class="tag" :class="STATUS_TAG[row.status]?.cls">
                 {{ STATUS_TAG[row.status]?.label ?? '待办' }}
               </span>
-              <span
-                class="deadline"
-                :class="`deadline--${row.deadline.tone}`"
-                :title="row.planDate ? `计划日期：${row.planDate}` : '未设置计划日期'"
-              >{{ row.deadline.label }}</span>
             </li>
           </ul>
-          <p v-if="focusTasks.remaining > 0" class="focus-remaining">
-            当前展示前 {{ focusTasks.items.length }} 项，另有 {{ focusTasks.remaining }} 项未完成重点任务
-          </p>
           <div v-if="!focusTasks.items.length" class="empty-focus">
             <div class="empty-focus__art" aria-hidden="true">
               <span class="empty-focus__card">
@@ -1955,24 +1962,13 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
   line-height: 1.6;
 }
 
-.focus-remaining {
-  color: #63738c;
-  font-size: 12px;
-  line-height: 1.6;
-  font-variant-numeric: tabular-nums;
-}
-
 .focus-counts strong {
   color: #24324a;
 }
 
-.focus-remaining {
-  margin: 14px 0 0;
-}
-
 .task-columns {
   display: grid;
-  grid-template-columns: 22px minmax(0, 1fr) 76px 112px;
+  grid-template-columns: 18px 22px minmax(0, 1fr) 76px;
   gap: 12px;
   padding: 5px 0;
   border-radius: 7px;
@@ -1984,7 +1980,7 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
 }
 
 .task-columns span:first-child {
-  grid-column: 2;
+  grid-column: 3;
 }
 
 .task-columns span:not(:first-child) {
@@ -2004,8 +2000,8 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
 
 .today__row {
   display: grid;
-  grid-template-columns: 22px minmax(0, 1fr) 76px 112px;
-  grid-template-areas: 'check title status deadline';
+  grid-template-columns: 18px 22px minmax(0, 1fr) 76px;
+  grid-template-areas: 'branch check title status';
   align-items: center;
   gap: 12px;
   min-height: 70px;
@@ -2059,8 +2055,43 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
   opacity: 0.5;
 }
 
+.today__row.is-child {
+  position: relative;
+  padding-left: min(calc(var(--level) * 22px), 25%);
+  min-height: 54px;
+}
+.today__row.is-child::before {
+  content: '';
+  position: absolute;
+  left: calc(min(calc(var(--level) * 22px), 25%) - 13px);
+  top: 0;
+  height: 50%;
+  width: 10px;
+  border: solid #afc7e2;
+  border-width: 0 0 1px 1px;
+  border-radius: 0 0 0 5px;
+}
+.branch-toggle {
+  grid-area: branch;
+  padding: 0;
+  width: 24px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  color: #24538a;
+  background: transparent;
+  font: 22px/1 sans-serif;
+  cursor: pointer;
+}
+.branch-toggle:hover { background: #dfedff; }
+.branch-toggle[aria-expanded="true"] { transform: rotate(90deg); }
+.focus-name { grid-area: title; min-width: 0; }
+.focus-name time { color: var(--wt-muted); font-size: 12px; }
+.key-star { color: #af6900; }
+.check.checked { background: #198567; cursor: default; }
+.today__row.is-finished .title { color: #526681; font-weight: 500; }
 .today__row .title {
-  grid-area: title;
+  text-decoration: none;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -2124,28 +2155,6 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
   border-color: rgba(255, 166, 61, 0.14);
   color: #894606;
   background: rgba(255, 166, 61, 0.09);
-}
-
-.deadline {
-  grid-area: deadline;
-  justify-self: end;
-  color: #53647f;
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.5;
-  font-variant-numeric: tabular-nums;
-}
-
-.deadline--overdue {
-  color: #b42318;
-}
-
-.deadline--today {
-  color: #8a5000;
-}
-
-.deadline--unscheduled {
-  font-weight: 400;
 }
 
 /* ── 空状态 3D 插画 ── */
@@ -2859,8 +2868,8 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
   }
 
   .today__row {
-    grid-template-columns: 22px minmax(0, 1fr) auto;
-    grid-template-areas: 'check title status' '. deadline deadline';
+    grid-template-columns: 16px 22px minmax(0, 1fr) auto;
+    grid-template-areas: 'branch check title status';
     gap: 4px 8px;
     padding: 12px 0;
   }
@@ -2870,9 +2879,6 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
     align-self: start;
   }
 
-  .deadline {
-    justify-self: start;
-  }
 }
 
 @media (max-width: 420px) {

@@ -691,8 +691,8 @@ class ReportSseFlowTest {
         for (int i = 1; i <= 12; i++) {
             long id = taskIdSeq.incrementAndGet();
             jdbc.update("INSERT INTO biz_task (id,user_id,title,content,status,progress,priority,"
-                            + "plan_date,parent_id,category,is_key,task_scope,create_time,update_time) "
-                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NOW(3),NOW(3))",
+                            + "create_time,parent_id,category,is_key,task_scope,finish_time,update_time) "
+                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,NOW(3))",
                     id, user.id, "emoji任务" + i, "😀".repeat(30), 1, 0, 2,
                     "2026-12-03", null, "OTHER", 0, "COMPANY");
         }
@@ -881,8 +881,8 @@ class ReportSseFlowTest {
         for (int i = 0; i < n; i++) {
             long id = taskIdSeq.incrementAndGet();
             jdbc.update("INSERT INTO biz_task (id,user_id,title,content,status,progress,priority,"
-                            + "plan_date,parent_id,category,is_key,task_scope,create_time,update_time) "
-                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NOW(3),NOW(3))",
+                            + "create_time,parent_id,category,is_key,task_scope,finish_time,update_time) "
+                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'2026-12-03',NOW(3))",
                     id, userId, "SSE任务" + i, "任务内容" + i, 2, 100, 2,
                     "2026-12-03", null, "OTHER", 0, "COMPANY");
         }

@@ -117,7 +117,7 @@ public class TaskController {
         return Result.ok(updated);
     }
 
-    /** GET /api/tasks/page 分页查询（按范围、status、plan_date 日期范围筛选） */
+    /** GET /api/tasks/page 分页查询（按范围、status、finish_time 日期范围筛选） */
     @GetMapping("/page")
     public Result<Page<BizTask>> page(
             @RequestParam(defaultValue = "1") int page,

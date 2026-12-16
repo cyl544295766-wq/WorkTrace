@@ -8,7 +8,6 @@ export interface InsightStats {
   doing: number
   pending: number
   unfinished: number
-  overdue: number
   highPending: number
   todayNew: number
   keyTasks: number
@@ -25,7 +24,7 @@ export interface AiInsight {
   stats: InsightStats
 }
 
-type InsightTask = Pick<TaskRow, 'status' | 'priority' | 'isKey' | 'planDate' | 'createTime'>
+type InsightTask = Pick<TaskRow, 'status' | 'priority' | 'isKey' | 'createTime'>
 
 /**
  * API 与任务列表独立请求：快照不匹配时不能把旧文案与新卡片拼在一起展示。
@@ -46,7 +45,6 @@ export function isInsightCurrent(
   let done = 0
   let doing = 0
   let pending = 0
-  let overdue = 0
   let highPending = 0
   let todayNew = 0
   let keyTasks = 0
@@ -54,13 +52,12 @@ export function isInsightCurrent(
     if (t.status === 2) done++
     if (t.status === 1) doing++
     if (t.status === 0 || t.status === 3) pending++
-    if (t.status !== 2 && t.planDate && t.planDate < today) overdue++
     if (t.status !== 2 && t.priority === 3) highPending++
     if (t.createTime?.slice(0, 10) === today) todayNew++
     if (t.isKey === 1) keyTasks++
   }
   return s.total === tasks.length && s.done === done && s.doing === doing && s.pending === pending
-    && s.unfinished === tasks.length - done && s.overdue === overdue && s.highPending === highPending
+    && s.unfinished === tasks.length - done && s.highPending === highPending
     && s.todayNew === todayNew && s.keyTasks === keyTasks
     && s.completionRate === (tasks.length ? Math.round(done * 100 / tasks.length) : 0)
 }

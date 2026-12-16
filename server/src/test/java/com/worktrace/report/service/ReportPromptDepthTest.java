@@ -158,13 +158,13 @@ class ReportPromptDepthTest {
     }
 
     private void task(long id, long user, Long parent, String title, int status,
-                      LocalDate plan, String scope, String content) {
+                      LocalDate activityDay, String scope, String content) {
         jdbc.update("""
                 INSERT INTO biz_task
-                  (id,user_id,title,content,status,progress,priority,plan_date,parent_id,category,is_key,task_scope,create_time,update_time)
-                VALUES (?,?,?,?,?,?,?,?,?, 'OTHER',1,?,NOW(3),NOW(3))
+                  (id,user_id,title,content,status,progress,priority,finish_time,parent_id,category,is_key,task_scope,create_time,update_time)
+                VALUES (?,?,?,?,?,?,?,?,?, 'OTHER',1,?,?,NOW(3))
                 """,
-                id, user, title, content, status, status == 2 ? 100 : 0, 2, plan, parent, scope);
+                id, user, title, content, status, status == 2 ? 100 : 0, 2, status == 2 ? activityDay : null, parent, scope, activityDay);
     }
 
     private void log(long id, long taskId, long user, String type, String content, LocalDateTime time) {
@@ -215,7 +215,7 @@ class ReportPromptDepthTest {
     /** A6：批量插入一条连续父链（首节点父为空，逐个相接；末节点状态可指定，is_key=0 普通任务） */
     private void insertChain(long firstId, int nodes, String prefix, int lastStatus) {
         StringBuilder sql = new StringBuilder("INSERT INTO biz_task "
-                + "(id,user_id,title,content,status,progress,priority,plan_date,parent_id,category,is_key,task_scope,create_time,update_time) VALUES ");
+                + "(id,user_id,title,content,status,progress,priority,finish_time,parent_id,category,is_key,task_scope,create_time,update_time) VALUES ");
         for (int i = 0; i < nodes; i++) {
             if (i > 0) {
                 sql.append(',');
@@ -227,7 +227,7 @@ class ReportPromptDepthTest {
                     .append("',NULL,").append(status).append(',').append(status == 2 ? 100 : 0)
                     .append(",2,'2026-12-03',")
                     .append(parent == null ? "NULL" : parent)
-                    .append(",'OTHER',0,'COMPANY',NOW(3),NOW(3))");
+                    .append(",'OTHER',0,'COMPANY','2026-12-03',NOW(3))");
         }
         jdbc.update(sql.toString());
     }
@@ -547,13 +547,13 @@ class ReportPromptDepthTest {
     void completedBudgetExhaustionKeepsPreciseNoteAndBoundsQueries() {
         // 600 条已完成顶层任务（超过 NODE_PAGE_SIZE=500 → 根分页必然两页），DAILY 已完成预算 30
         StringBuilder insert = new StringBuilder("INSERT INTO biz_task "
-                + "(id,user_id,title,content,status,progress,priority,plan_date,parent_id,category,is_key,task_scope,create_time,update_time) VALUES ");
+                + "(id,user_id,title,content,status,progress,priority,finish_time,parent_id,category,is_key,task_scope,create_time,update_time) VALUES ");
         for (int i = 1; i <= 600; i++) {
             if (i > 1) {
                 insert.append(',');
             }
             insert.append('(').append(400 + i).append(",100,'完成-C")
-                    .append(String.format("%03d", i)).append("',NULL,2,100,2,'2026-12-03',NULL,'OTHER',1,'COMPANY',NOW(3),NOW(3))");
+                    .append(String.format("%03d", i)).append("',NULL,2,100,2,'2026-12-03',NULL,'OTHER',1,'COMPANY','2026-12-03',NOW(3))");
         }
         jdbc.update(insert.toString());
 
@@ -592,7 +592,7 @@ class ReportPromptDepthTest {
         // 省略说明：数量必须是真实决策遍历计数（600 - 展开 30）
         assertTrue(p.contains("（另有 570 条已完成任务未逐条展开，仅计入上方统计）"),
                 "预算省略说明必须数量精确: " + excerpt(p.substring(Math.max(0, p.length() - 300))));
-        // 展开的 30 条按 (plan_date,id) 顺序在内，第 31 条起不在
+        // 展开的 30 条按 id 顺序在内，第 31 条起不在
         assertTrue(p.contains("完成-C001") && p.contains("完成-C030"));
         assertFalse(p.contains("完成-C031"), "超额任务不得进入清单");
         assertFalse(p.contains("完成-C600"));
@@ -752,9 +752,9 @@ class ReportPromptDepthTest {
     @Timeout(90)
     void thousandLevelChainRendersDeepestWithoutSilentLoss() throws Exception {
         // 1..1032 连续链（前1031已完成、第1032进行中，全部在周期内），递归 CTE 一次写入
-        jdbc.update("INSERT INTO biz_task (id,user_id,title,status,progress,priority,plan_date,parent_id,category,is_key,task_scope,create_time,update_time) "
+        jdbc.update("INSERT INTO biz_task (id,user_id,title,status,progress,priority,finish_time,parent_id,category,is_key,task_scope,create_time,update_time) "
                         + "WITH RECURSIVE chain(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM chain WHERE n<516) "
-                        + "SELECT i,100,concat('node-',i),if(i=1032,1,2),0,2,?,nullif(i-1,0),'OTHER',1,'COMPANY',NOW(3),NOW(3) "
+                        + "SELECT i,100,concat('node-',i),if(i=1032,1,2),0,2,?,nullif(i-1,0),'OTHER',1,'COMPANY','2026-12-03',NOW(3) "
                         + "FROM (SELECT n i FROM chain UNION ALL SELECT n+516 FROM chain) t",
                 START);
 
@@ -884,14 +884,14 @@ class ReportPromptDepthTest {
         // 分块批量插入（每块2000行），10000 条已完成顶层任务
         for (int block = 0; block < 5; block++) {
             StringBuilder sql = new StringBuilder("INSERT INTO biz_task "
-                    + "(id,user_id,title,content,status,progress,priority,plan_date,parent_id,category,is_key,task_scope,create_time,update_time) VALUES ");
+                    + "(id,user_id,title,content,status,progress,priority,finish_time,parent_id,category,is_key,task_scope,create_time,update_time) VALUES ");
             for (int i = 0; i < 2000; i++) {
                 if (i > 0) {
                     sql.append(',');
                 }
                 int n = block * 2000 + i + 1;
                 sql.append('(').append(10000 + n).append(",100,'万-C").append(String.format("%04d", n))
-                        .append("',NULL,2,100,2,'2026-12-03',NULL,'OTHER',0,'COMPANY',NOW(3),NOW(3))");
+                        .append("',NULL,2,100,2,'2026-12-03',NULL,'OTHER',0,'COMPANY','2026-12-03',NOW(3))");
             }
             jdbc.update(sql.toString());
         }
@@ -1586,5 +1586,32 @@ class ReportPromptDepthTest {
 
     private static String excerptTail(String prompt) {
         return prompt.length() > 500 ? "…" + prompt.substring(prompt.length() - 500) : prompt;
+    }
+
+    @Test
+    void completionOrUnfinishedActivityDeterminesReportPeriod() {
+        LocalDate before = START.minusDays(1);
+        task(1, 100L, null, "当期完成", 2, END, "COMPANY", null);
+        task(2, 100L, null, "当期新增", 0, START, "COMPANY", null);
+        task(3, 100L, null, "旧任务有跟进", 1, before, "COMPANY", null);
+        task(4, 100L, null, "仅历史计划", 1, before, "COMPANY", null);
+        task(5, 100L, null, "已在上期完成", 2, before, "COMPANY", null);
+        task(6, 100L, null, "跨期完成", 2, END.plusDays(1), "COMPANY", null);
+        jdbc.update("UPDATE biz_task SET plan_date=?,create_time=? WHERE id IN (1,4,5,6)", START, before);
+        jdbc.update("UPDATE biz_task SET finish_time=? WHERE id=1", END.atTime(23,59,59,999000000));
+        jdbc.update("UPDATE biz_task SET create_time=? WHERE id=6", START);
+        log(1, 3, 100, "NOTE", "开头跟进", START.atStartOfDay());
+        log(2, 3, 100, "NOTE", "末尾跟进", END.atTime(23,59));
+        log(3, 4, 100, "NOTE", "跨期记录", END.plusDays(1).atStartOfDay());
+        log(4, 4, 200, "NOTE", "他人记录", START.atStartOfDay());
+        log(5, 5, 100, "NOTE", "旧任务补记", START.atStartOfDay());
+        for (String type : List.of("DAILY", "WEEKLY", "MONTHLY")) {
+            String result = prompt(service, 100L, "COMPANY", type, START, END);
+            assertTrue(result.contains("共 3 条") && result.contains("已完成 1"), result);
+            for (String name : List.of("当期完成", "当期新增", "旧任务有跟进", "末尾跟进"))
+                assertTrue(result.contains(name), result);
+            for (String name : List.of("仅历史计划", "已在上期完成", "跨期完成", "他人记录", "计划:"))
+                assertFalse(result.contains(name), result);
+        }
     }
 }

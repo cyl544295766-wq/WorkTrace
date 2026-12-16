@@ -1,48 +1,53 @@
 import type { TaskRow } from '@/api/tasks'
 
-type FocusTask = Pick<TaskRow, 'id' | 'isKey' | 'status' | 'priority' | 'planDate'>
+type FocusTask = Pick<TaskRow, 'id' | 'parentId' | 'isKey' | 'status' | 'priority'>
 
-export type DeadlineTone = 'overdue' | 'today' | 'upcoming' | 'unscheduled'
-
-export interface TaskDeadline {
-  label: string
-  tone: DeadlineTone
-  daysUntil: number | null
-}
-
-/** 使用日历日期的 UTC 序号计算天数，避免夏令时让一天变成 23 或 25 小时。 */
-function calendarDay(value: string | null): number | null {
-  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null
-  const milliseconds = Date.parse(`${value}T00:00:00Z`)
-  if (!Number.isFinite(milliseconds) || new Date(milliseconds).toISOString().slice(0, 10) !== value) return null
-  return milliseconds / 86_400_000
-}
-
-export function taskDeadline(planDate: string | null, today: string): TaskDeadline {
-  const planned = calendarDay(planDate)
-  const current = calendarDay(today)
-  if (planned === null || current === null) {
-    return { label: '未设置日期', tone: 'unscheduled', daysUntil: null }
+/** 先找最外层的未完成重点，再展开其子树。重点计数与实际展示的子任务数分开。 */
+export function buildFocusTasks<T extends FocusTask>(tasks: readonly T[], collapsed: ReadonlySet<number> = new Set()) {
+  const byId = new Map(tasks.map(t => [t.id, t]))
+  const kids = new Map<number, T[]>()
+  const roots: T[] = []
+  const marked: T[] = []
+  let total = 0
+  for (const t of byId.values()) {
+    if (t.isKey === 1) {
+      total++
+      if (t.status !== 2) marked.push(t)
+    }
+    if (t.parentId == null || !byId.has(t.parentId)) roots.push(t)
+    else {
+      const group = kids.get(t.parentId) ?? []
+      group.push(t)
+      kids.set(t.parentId, group)
+    }
   }
-  const daysUntil = planned - current
-  if (daysUntil < 0) return { label: `已逾期 ${-daysUntil} 天`, tone: 'overdue', daysUntil }
-  if (daysUntil === 0) return { label: '今日到期', tone: 'today', daysUntil }
-  if (daysUntil === 1) return { label: '明日到期', tone: 'upcoming', daysUntil }
-  const date = planDate!
-  return { label: date.slice(0, 4) === today.slice(0, 4) ? date.slice(5) : date, tone: 'upcoming', daysUntil }
-}
-
-const DEADLINE_ORDER: Record<DeadlineTone, number> = { overdue: 0, today: 1, upcoming: 2, unscheduled: 3 }
-
-/** 仅生成首页视图，不改写任务状态、日期或重点标记。 */
-export function buildFocusTasks<T extends FocusTask>(tasks: readonly T[], today: string) {
-  const marked = tasks.filter(task => task.isKey === 1)
-  const unfinished = marked.filter(task => task.status !== 2)
-    .map(task => ({ ...task, deadline: taskDeadline(task.planDate, today) }))
-    .sort((a, b) => DEADLINE_ORDER[a.deadline.tone] - DEADLINE_ORDER[b.deadline.tone]
-      || (a.deadline.daysUntil ?? 0) - (b.deadline.daysUntil ?? 0)
-      || b.priority - a.priority
-      || a.id - b.id)
-  const items = unfinished.slice(0, 3)
-  return { total: marked.length, unfinished: unfinished.length, remaining: unfinished.length - items.length, items }
+  const order = (a: T, b: T) => b.priority - a.priority || a.id - b.id
+  const visited = new Set<number>()
+  const entries: T[] = []
+  // 未标重点的上级不占一行，其下独立的未完成重点仍可作为入口。
+  const scan = roots.map(row => ({ row, covered: false }))
+  while (scan.length) {
+    const { row, covered } = scan.pop()!
+    if (visited.has(row.id)) continue
+    visited.add(row.id)
+    const eligible = row.isKey === 1 && row.status !== 2
+    if (eligible && !covered) entries.push(row)
+    for (const child of kids.get(row.id) ?? []) scan.push({ row: child, covered: covered || eligible })
+  }
+  // 无根环中也保留可达的重点，展开时按 id 去重。
+  for (const row of marked) if (!visited.has(row.id)) entries.push(row)
+  const items: (T & { depth: number; hasChildren: boolean })[] = []
+  const seen = new Set<number>()
+  const stack = entries.sort(order).reverse().map(row => ({ row, depth: 0, hidden: false }))
+  while (stack.length) {
+    const { row, depth, hidden } = stack.pop()!
+    if (seen.has(row.id)) continue
+    seen.add(row.id)
+    const children = (kids.get(row.id) ?? []).filter(child => !seen.has(child.id)).sort(order)
+    if (!hidden) items.push({ ...row, depth, hasChildren: children.length > 0 })
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push({ row: children[i]!, depth: depth + 1, hidden: hidden || collapsed.has(row.id) })
+    }
+  }
+  return { total, unfinished: marked.length, items }
 }

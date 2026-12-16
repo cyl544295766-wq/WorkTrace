@@ -14,7 +14,6 @@ public record InsightStatsVO(
         int doing,
         int pending,
         int unfinished,
-        int overdue,
         int highPending,
         int todayNew,
         int keyTasks,

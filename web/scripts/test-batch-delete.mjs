@@ -50,7 +50,7 @@ async function settle(rounds = 20) {
 function row(id, over = {}) {
   return {
     id, title: `任务${id}`, category: 'FEATURE', status: 'todo', priority: 'medium',
-    progress: 0, planDate: '', hours: 0, parentId: null, isKey: 0,
+    progress: 0, hours: 0, parentId: null, isKey: 0,
     taskScope: 'COMPANY', finishTime: '', children: [], ...over,
   }
 }
@@ -58,7 +58,7 @@ function row(id, over = {}) {
 /** 服务端行（ApiTask 形状，供 fetchAllTaskRows / loadTasks 回读） */
 function apiRow(id, over = {}) {
   return {
-    id, title: `任务${id}`, status: 0, priority: 2, progress: 0, planDate: null,
+    id, title: `任务${id}`, status: 0, priority: 2, progress: 0,
     actualHours: null, parentId: null, category: 'FEATURE', isKey: 0,
     taskScope: 'COMPANY', finishTime: null, createTime: null, ...over,
   }
@@ -153,7 +153,7 @@ function makePut(server, { failWhen } = {}) {
       }
       const r = server.get(body.id)
       if (r) {
-        for (const k of ['title', 'category', 'status', 'priority', 'progress', 'planDate', 'actualHours', 'isKey']) {
+        for (const k of ['title', 'category', 'status', 'priority', 'progress', 'actualHours', 'isKey']) {
           if (Object.hasOwn(body, k)) r[k] = body[k]
         }
       }
@@ -1023,7 +1023,7 @@ test('场景30 未参与删除的任务及其字段、展开状态、选择完�
   const { httpPut } = makePut(server)
   const a = row(1, { title: '将被删除' })
   const b = row(2, { title: '失败任务' })
-  const c = row(3, { title: '旁观任务', status: 'doing', priority: 'high', progress: 40, planDate: '2026-12-05', isKey: 1 })
+  const c = row(3, { title: '旁观任务', status: 'doing', priority: 'high', progress: 40, hours: 3, isKey: 1 })
   const { ctx } = harness({ server, httpDelete, httpPut })
   ctx.tasks.value = [a, b, c]
   ctx.selectedRows.value = [a, b] // c 未参与
@@ -1038,8 +1038,8 @@ test('场景30 未参与删除的任务及其字段、展开状态、选择完�
   assert.equal(keptC, c, '对象引用不变（未被重写）')
   assert.deepEqual(
     { title: keptC.title, status: keptC.status, priority: keptC.priority, progress: keptC.progress,
-      planDate: keptC.planDate, isKey: keptC.isKey },
-    { title: '旁观任务', status: 'doing', priority: 'high', progress: 40, planDate: '2026-12-05', isKey: 1 },
+      hours: keptC.hours, isKey: keptC.isKey },
+    { title: '旁观任务', status: 'doing', priority: 'high', progress: 40, hours: 3, isKey: 1 },
     '字段逐一不变',
   )
   assert.ok(ctx.expandedIds.value.has(3), '无关任务展开状态保留')

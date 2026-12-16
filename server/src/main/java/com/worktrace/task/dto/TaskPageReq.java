@@ -12,9 +12,9 @@ public record TaskPageReq(
         int size,
         /** 按状态筛（0-3），空=不过滤 */
         Integer status,
-        /** plan_date >= startDate，空=不过滤 */
+        /** finish_time >= startDate，空=不过滤 */
         LocalDate startDate,
-        /** plan_date <= endDate，空=不过滤 */
+        /** finish_time < endDate 次日零点，空=不过滤 */
         LocalDate endDate,
         /** 任务范围 COMPANY/PERSONAL，空=COMPANY */
         String taskScope

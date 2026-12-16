@@ -7,7 +7,6 @@ import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 
 import java.math.BigDecimal;
-import java.time.LocalDate;
 
 /**
  * 新增任务请求。
@@ -34,9 +33,6 @@ public record TaskCreateReq(
         @Min(value = 1, message = "优先级取值 1-3")
         @Max(value = 3, message = "优先级取值 1-3")
         Integer priority,
-
-        /** 计划日期 YYYY-MM-DD，可空 */
-        LocalDate planDate,
 
         /** 实际工时，可空 */
         BigDecimal actualHours,

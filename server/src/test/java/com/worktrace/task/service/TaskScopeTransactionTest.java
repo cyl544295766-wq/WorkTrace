@@ -166,7 +166,7 @@ class TaskScopeTransactionTest {
 
         // 只提交 title：未提交的 plan_date/actual_hours/priority 必须原样保留
         BizTask afterTitle = service.update(100L, new TaskUpdateReq(10L, "新标题", null, null, null,
-                null, null, null, null, null, null, null));
+                null, null, null, null, null, null));
         assertNotNull(afterTitle);
         assertEquals("新标题", jdbc.queryForObject("SELECT title FROM biz_task WHERE id=10", String.class));
         assertEquals("2026-12-10",
@@ -177,17 +177,15 @@ class TaskScopeTransactionTest {
                 "未提交的实际工时必须保留");
         assertEquals(3, jdbc.queryForObject("SELECT priority FROM biz_task WHERE id=10", Integer.class).intValue());
 
-        // 明确清空 plan_date：只有它变 NULL，其余字段与值都不受影响
+        // 明确清空 actual_hours：只有它变 NULL，其余字段与值都不受影响
         BizTask afterClear = service.update(100L, new TaskUpdateReq(10L, null, null, null, null,
-                null, null, null, null, null, null, List.of("planDate")));
+                null, null, null, null, null, List.of("actualHours")));
         assertNotNull(afterClear);
-        assertNull(afterClear.getPlanDate(), "回读实体的计划日期必须为 null");
-        assertNull(jdbc.queryForObject("SELECT plan_date FROM biz_task WHERE id=10", Object.class),
-                "数据库中的计划日期必须被清成 NULL");
+        assertNull(afterClear.getActualHours());
+        assertNotNull(jdbc.queryForObject("SELECT plan_date FROM biz_task WHERE id=10", Object.class));
         assertEquals("新标题", jdbc.queryForObject("SELECT title FROM biz_task WHERE id=10", String.class),
                 "清空不得波及未提交字段");
         assertEquals(3, jdbc.queryForObject("SELECT priority FROM biz_task WHERE id=10", Integer.class).intValue());
-        assertEquals(5.5, afterClear.getActualHours().doubleValue());
     }
 
     /** 清空语义的拒绝路径：白名单外字段与「既给值又清空」都必须 400，且不产生任何写入 */
@@ -195,13 +193,11 @@ class TaskScopeTransactionTest {
     void clearFieldsValidationRejectsWithoutWriting() {
         String titleBefore = jdbc.queryForObject("SELECT title FROM biz_task WHERE id=10", String.class);
         BizException unknown = assertThrows(BizException.class, () -> service.update(100L,
-                new TaskUpdateReq(10L, null, null, null, null, null, null, null, null, null,
+                new TaskUpdateReq(10L, null, null, null, null, null, null, null, null,
                         null, List.of("title"))));
         assertEquals(Result.BAD_REQUEST, unknown.getCode());
         BizException conflict = assertThrows(BizException.class, () -> service.update(100L,
-                new TaskUpdateReq(10L, null, null, null, null, null,
-                        java.time.LocalDate.of(2026, 12, 10), null, null, null, null,
-                        List.of("planDate"))));
+                new TaskUpdateReq(10L, null, null, null, null, null, java.math.BigDecimal.ONE, null, null, null, List.of("actualHours"))));
         assertEquals(Result.BAD_REQUEST, conflict.getCode());
         assertEquals(titleBefore, jdbc.queryForObject("SELECT title FROM biz_task WHERE id=10", String.class),
                 "校验失败不得写库");
@@ -290,11 +286,11 @@ class TaskScopeTransactionTest {
 
     private static com.worktrace.task.dto.TaskCreateReq createReq(Long parentId, Integer status, Integer progress) {
         return new com.worktrace.task.dto.TaskCreateReq("A4 finish test", null, status, progress,
-                null, null, null, parentId, null, null, null);
+                null, null, parentId, null, null, null);
     }
 
     private static TaskUpdateReq statusReq(Long id, Integer status) {
-        return new TaskUpdateReq(id, null, null, status, null, null, null, null, null, null, null, null);
+        return new TaskUpdateReq(id, null, null, status, null, null, null, null, null, null, null);
     }
 
     private List<String> ownedScopes() {

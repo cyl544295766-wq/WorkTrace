@@ -368,10 +368,18 @@ public class ReportService {
      */
     private static final int RENDER_INDENT_CAP = 6;
 
-    /** 稳定排序：(plan_date 空值靠后, id)——与原游标分页 ORDER BY 完全一致，批量载入后内存排序复用 */
-    private static final Comparator<BizTask> BY_PLAN_ID = Comparator
-            .comparing(BizTask::getPlanDate, Comparator.nullsLast(Comparator.naturalOrder()))
-            .thenComparing(BizTask::getId);
+
+    private static final Comparator<BizTask> BY_ID = Comparator.comparing(BizTask::getId);
+
+    // 聚合、祖先与结构分页共用同一周期条件，结束日按次日零点排除。EXISTS 避免多次跟进重复计数。
+    private static final String PERIOD_FILTER = """
+            ((status = 2 AND finish_time >= {0} AND finish_time < {1})
+              OR (status <> 2 AND ((create_time >= {0} AND create_time < {1})
+                OR EXISTS (SELECT 1 FROM biz_task_log activity
+                    WHERE activity.task_id = biz_task.id AND activity.user_id = biz_task.user_id
+                      AND activity.create_time >= {0} AND activity.create_time < {1}
+                      AND activity.content REGEXP '[^[:space:]]'))))
+            """;
 
     /** 跟进稳定排序：createTime 降序、同刻 id 降序（读取分组与全局选择共用） */
     private static final Comparator<BizTaskLog> LOG_TIME_DESC = (a, b) -> {
@@ -764,7 +772,7 @@ public class ReportService {
      *       超出部分只计数量（「另有 N 条…」说明，数量 = 周期内统计 − 周期内已展开 − 层级异常，
      *       与展开侧同用户同范围同日期口径，不再拿剪枝分支数当省略任务数）；</li>
      *   <li><b>明细按 Prompt 预算限量</b>：决策遍历游标分批加载子级——只访问「根 + 展开节点的子级」，
-     *       根/子节点均 (planDate, id) 稳定排序分页（≤{@value NODE_PAGE_SIZE} 行/页），范围过滤下推 SQL；
+     *       根/子节点均 id 稳定排序分页（≤{@value NODE_PAGE_SIZE} 行/页），范围过滤下推 SQL；
      *       被剪枝子树的内部一行不读；标题/正文/优先级等明细列只对展开集读取；</li>
      *   <li><b>跟进记录只查展开集</b>（周期范围、单任务 {@value LOGS_PER_TASK} 条、总预算规则不变）；</li>
      *   <li><b>逐字段截断</b>：标题 40 / 详情 60 / 跟进 40 字符。</li>
@@ -783,7 +791,7 @@ public class ReportService {
      *
      * <p>A6 机制：
      * <ul>
-     *   <li><b>批量结构索引替代逐节点 N+1</b>：周期内任务 (id,parent,status,planDate) 按 id keyset
+     *   <li><b>批量结构索引替代逐节点 N+1</b>：周期内任务 (id,parent,status) 按 id keyset
      *       分页（≤{@value NODE_PAGE_SIZE} 行/页）一次载入 ∪ 祖先骨架 → 内存索引
      *       （id→轻量节点、parent→已排序子级、根列表）；决策遍历、容器判定、不可达识别、
      *       省略核算全部复用该索引，查询次数只随分页批次增长，与层级/展开数无关；</li>
@@ -881,15 +889,14 @@ public class ReportService {
                 renderRoots.add(t);
             }
         }
-        renderRoots.sort(BY_PLAN_ID);
-        renderChildren.values().forEach(list -> list.sort(BY_PLAN_ID));
+        renderRoots.sort(BY_ID);
+        renderChildren.values().forEach(list -> list.sort(BY_ID));
 
         // ── A5 省略核算（真实数量）：周期内统计 − 周期内已展开 − 层级异常（索引内存识别，零查询）──
         int expandedDoneInPeriod = 0;
         int expandedUnfinishedInPeriod = 0;
         for (BizTask t : metaById.values()) {
-            if (t.getPlanDate() != null && !t.getPlanDate().isBefore(startDate)
-                    && !t.getPlanDate().isAfter(endDate)) {
+            if (index.periodIds.contains(t.getId())) {
                 if (t.getStatus() != null && t.getStatus() == 2) {
                     expandedDoneInPeriod++;
                 } else {
@@ -931,7 +938,7 @@ public class ReportService {
         // 阶段1：分类与成本——逐节点有界临时串测完即弃（不缓存全量候选渲染字符串）；
         // 先于预算计算执行（它不需要预算），以便按节点数做跨段取整补偿
         List<NodePlan> plans = planNodes(renderRoots, renderChildren, logsByTask, withContentIds,
-                startDate, endDate, seqById, cancelled);
+                index.periodIds, seqById, cancelled);
         // 正文预算：扣除头部/尾部/说明预留后，补偿分段估算的向上取整浪费——
         // 浪费上界 ≈ 3 Token/节点，按 预留/4 封顶（保证 slack + 实际说明 ≤ 说明预留，
         // 总量仍受发送前终检约束）。「恰好容纳」因此不会因取整误差误触发压缩。
@@ -1078,8 +1085,7 @@ public class ReportService {
                         "SUM(CASE WHEN is_key = 1 THEN 1 ELSE 0 END) AS key_cnt")
                 .eq("user_id", userId)
                 .eq("task_scope", scope)
-                .ge("plan_date", startDate)
-                .le("plan_date", endDate));
+                .apply(PERIOD_FILTER, startDate.atStartOfDay(), endDate.plusDays(1).atStartOfDay()));
         return rows == null || rows.isEmpty() ? Map.of() : rows.get(0);
     }
 
@@ -1091,7 +1097,7 @@ public class ReportService {
 
     /**
      * 祖先骨架（必要祖先，≤5 轮补拉、userId 过滤）：周期内任务的父链 + 周期外祖先，
-     * 只取 (id, parentId, status, planDate) 四列——树形结构与游走决策用，明细列不在此读取。
+     * 只取 (id, parentId, status) 三列——树形结构与游走决策用，明细列不在此读取。
      * 与历史「nodeMap 补拉」同一语义：parentId 指向他人/已删除任务 → 查不到 → 调用方落孤儿根。
      */
     private Map<Long, BizTask> loadAncestorSkeleton(Long userId, String scope, LocalDate startDate, LocalDate endDate,
@@ -1104,8 +1110,7 @@ public class ReportService {
                 .eq("user_id", userId)
                 .eq("task_scope", scope)
                 .isNotNull("parent_id")
-                .ge("plan_date", startDate)
-                .le("plan_date", endDate));
+                .apply(PERIOD_FILTER, startDate.atStartOfDay(), endDate.plusDays(1).atStartOfDay()));
         batches[0]++;
         for (Map<String, Object> r : parentRows) {
             Object pid = r.get("pid");
@@ -1116,7 +1121,7 @@ public class ReportService {
         for (int round = 0; round < 5 && !pending.isEmpty(); round++) {
             checkCancelled(cancelled);
             List<BizTask> rows = bizTaskMapper.selectList(Wrappers.<BizTask>lambdaQuery()
-                    .select(BizTask::getId, BizTask::getParentId, BizTask::getStatus, BizTask::getPlanDate)
+                    .select(BizTask::getId, BizTask::getParentId, BizTask::getStatus)
                     .in(BizTask::getId, pending)
                     .eq(BizTask::getUserId, userId)
                     .eq(BizTask::getTaskScope, scope));
@@ -1137,9 +1142,9 @@ public class ReportService {
     }
 
     /**
-     * A6 批量结构索引：周期内任务 (id,parent_id,status,plan_date) 按 id keyset 分页载入
+     * A6 批量结构索引：周期内任务 (id,parent_id,status) 按 id keyset 分页载入
      * （≤{@value NODE_PAGE_SIZE} 行/页，仅结构字段、不含正文/详情）∪ 祖先骨架，一次构建：
-     * id→轻量节点、parent→按 (planDate,id) 稳定排序的子级、根列表（父不在节点集）。
+     * id→轻量节点、parent→按 id 稳定排序的子级、根列表（父不在节点集）。
      * 决策遍历/容器判定/不可达识别/省略核算全部复用本索引——查询次数只随分页批次增长，
      * 与任务层级、展开节点数量无关（消除逐展开节点查子级的 N+1）。
      * 限定 user+范围+日期，行数受 {@value STRUCTURE_MAX_ROWS} 保护，超限按业务错误明确提示。
@@ -1152,11 +1157,10 @@ public class ReportService {
         while (true) {
             checkCancelled(cancelled);
             List<BizTask> rows = bizTaskMapper.selectList(Wrappers.<BizTask>lambdaQuery()
-                    .select(BizTask::getId, BizTask::getParentId, BizTask::getStatus, BizTask::getPlanDate)
+                    .select(BizTask::getId, BizTask::getParentId, BizTask::getStatus)
                     .eq(BizTask::getUserId, userId)
                     .eq(BizTask::getTaskScope, scope)
-                    .ge(BizTask::getPlanDate, startDate)
-                    .le(BizTask::getPlanDate, endDate)
+                    .apply(PERIOD_FILTER, startDate.atStartOfDay(), endDate.plusDays(1).atStartOfDay())
                     .gt(BizTask::getId, cursorId)
                     .orderByAsc(BizTask::getId)
                     .last("LIMIT " + NODE_PAGE_SIZE));
@@ -1183,7 +1187,7 @@ public class ReportService {
                 nodeById.putIfAbsent(s.getId(), s);
             }
         }
-        // 子级索引 + 根列表：与原根/子游标分页的行集、排序语义一致（节点集内、(planDate,id) 稳定序）
+        // 子级索引 + 根列表：与原根/子游标分页的行集、排序语义一致（节点集内、id 稳定序）
         Map<Long, List<BizTask>> children = new HashMap<>();
         List<BizTask> roots = new ArrayList<>();
         for (BizTask n : nodeById.values()) {
@@ -1194,8 +1198,8 @@ public class ReportService {
                 children.computeIfAbsent(pid, k -> new ArrayList<>()).add(n);
             }
         }
-        roots.sort(BY_PLAN_ID);
-        children.values().forEach(list -> list.sort(BY_PLAN_ID));
+        roots.sort(BY_ID);
+        children.values().forEach(list -> list.sort(BY_ID));
         return new StructureIndex(nodeById, children, roots, periodIds);
     }
 
@@ -1285,7 +1289,7 @@ public class ReportService {
      *   <li>未完成任务 → 受 {@value UNFINISHED_CAP} 上限保护。</li>
      * </ul>
      * 被剪枝节点整棵子树不再访问（不展开、不计数）——子级来自 {@link StructureIndex}
-     * （已按 (planDate,id) 稳定排序），零逐节点查询；剪枝子树的详情/跟进也一行不读。
+     * （已按 id 稳定排序），零逐节点查询；剪枝子树的详情/跟进也一行不读。
      *
      * <p><b>深度无关 + 防环（A5/A6）</b>：显式栈迭代前序，无 depth 上限；每个任务 id 经
      * {@code visited} 只处理一次（自环/祖先环/重复节点即终止，计数进 {@code anomalySkipped}）；
@@ -1389,7 +1393,7 @@ public class ReportService {
             List<Long> batch = ids.subList(i, Math.min(i + DETAIL_BATCH_SIZE, ids.size()));
             List<Map<String, Object>> rows = bizTaskMapper.selectMaps(Wrappers.<BizTask>query()
                     .select("id", "parent_id", "title", "status", "progress", "priority",
-                            "plan_date", "actual_hours", "is_key + 0 AS is_key",
+                            "finish_time", "actual_hours", "is_key + 0 AS is_key",
                             "(content IS NOT NULL AND content <> '') AS has_content")
                     .eq("user_id", userId)
                     .eq("task_scope", scope)
@@ -1428,12 +1432,9 @@ public class ReportService {
         if (pri instanceof Number n) {
             t.setPriority(n.intValue());
         }
-        Object pd = r.get("plan_date");
-        if (pd instanceof java.sql.Date d) {
-            t.setPlanDate(d.toLocalDate());
-        } else if (pd instanceof java.time.LocalDate ld) {
-            t.setPlanDate(ld);
-        }
+        Object finish = r.get("finish_time");
+        if (finish instanceof java.sql.Timestamp stamp) t.setFinishTime(stamp.toLocalDateTime());
+        else if (finish instanceof LocalDateTime time) t.setFinishTime(time);
         Object ah = r.get("actual_hours");
         if (ah instanceof java.math.BigDecimal bd) {
             t.setActualHours(bd);
@@ -1596,7 +1597,7 @@ public class ReportService {
     private List<NodePlan> planNodes(List<BizTask> roots, Map<Long, List<BizTask>> children,
                                      Map<Long, List<BizTaskLog>> logsByTask,
                                      Set<Long> withContentIds,
-                                     LocalDate startDate, LocalDate endDate,
+                                     Set<Long> periodIds,
                                      Map<Long, Integer> seqById, BooleanSupplier cancelled) {
         List<NodePlan> plans = new ArrayList<>();
         Map<Long, String> tagById = new HashMap<>(); // 父标签在前序中先于子分配
@@ -1619,15 +1620,15 @@ public class ReportService {
                     : (parentTag != null
                         ? "[" + realTag + "][第" + (frame.depth + 1) + "层][父级:" + parentTag + "] "
                         : "[" + realTag + "][第" + (frame.depth + 1) + "层][上级路径已压缩] ");
-            String lineForCost = bullet + tagPart + taskLine(node, frame.depth, frame.orphanRoot) + "\n";
+            boolean inPeriod = periodIds.contains(node.getId());
+            String lineForCost = bullet + tagPart + taskLine(node, frame.depth, frame.orphanRoot, inPeriod) + "\n";
             int status = node.getStatus() == null ? 0 : node.getStatus();
             boolean hasLogs = logsByTask.containsKey(node.getId());
             boolean critical = status != 2 || (node.getIsKey() != null && node.getIsKey() == 1) || hasLogs;
             int logsTok = hasLogs
                     ? estimateTokens(buildLogsStr(logsByTask.get(node.getId()), frame.depth))
                     : 0;
-            boolean inPeriod = node.getPlanDate() != null && !node.getPlanDate().isBefore(startDate)
-                    && !node.getPlanDate().isAfter(endDate);
+
             tagById.put(node.getId(), realTag);
             plans.add(new NodePlan(node, frame.depth, frame.orphanRoot, critical,
                     children.containsKey(node.getId()), inPeriod,
@@ -1929,7 +1930,7 @@ public class ReportService {
             }
             String bullet = p.depth == 0 ? (seqById.getOrDefault(p.node.getId(), 0) + 1) + ". "
                     : (p.depth == 1 ? "  - " : "    · ");
-            String line = bullet + tagPart + taskLine(p.node, p.depth, p.orphanRoot) + "\n";
+            String line = bullet + tagPart + taskLine(p.node, p.depth, p.orphanRoot, p.inPeriod) + "\n";
             // 详情行与分配阶段共用 detailLineOf：规划成本 = 渲染成本（A6r3）
             String detailLine = "FULL".equals(p.decision)
                     ? detailLineOf(p.depth, contentById.get(p.node.getId())) : "";
@@ -1988,15 +1989,17 @@ public class ReportService {
     }
 
     /** 单任务行：标题 + 状态 + 元信息（缩进由调用方 bullet 控制） */
-    private String taskLine(BizTask t, int depth, boolean orphanRoot) {
+    private String taskLine(BizTask t, int depth, boolean orphanRoot, boolean inPeriod) {
         StringBuilder sb = new StringBuilder();
         sb.append("《").append(clip(t.getTitle(), 40)).append("》[").append(statusTag(t)).append(']');
         List<String> meta = new ArrayList<>();
         if (t.getPriority() != null) {
             meta.add("优先级:" + priorityLabel(t.getPriority()));
         }
-        if (t.getPlanDate() != null) {
-            meta.add("计划:" + t.getPlanDate());
+        if (!inPeriod) {
+            meta.add("仅作层级背景");
+        } else if (t.getStatus() == 2 && t.getFinishTime() != null) {
+            meta.add("完成:" + t.getFinishTime().toLocalDate());
         }
         if (t.getActualHours() != null) {
             meta.add("工时:" + t.getActualHours() + "h");

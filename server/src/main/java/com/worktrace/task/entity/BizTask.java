@@ -6,7 +6,6 @@ import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
 
 import java.math.BigDecimal;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 
 /**
@@ -44,9 +43,6 @@ public class BizTask {
 
     /** 1低 2中 3高 */
     private Integer priority;
-
-    /** 计划日期 plan_date */
-    private LocalDate planDate;
 
     /** 实际工时 actual_hours（支持小数） */
     private BigDecimal actualHours;

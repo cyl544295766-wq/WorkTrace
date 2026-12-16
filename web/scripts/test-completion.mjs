@@ -36,7 +36,7 @@ const taskListCode = transpile(extract(taskListSource, 'TaskList.ts', [
   'snapshot', 'savedFields', 'changedFields', 'persistDiff', 'enqueueSave', 'flushTaskSave',
   'buildUpdateBody', 'retrySave', 'reapplyPendingSaves', 'clampProgress',
   'loadTasks', 'flushPendingEdit', 'switchScope',
-  'syncParents', 'findTask', 'buildTree', 'fromApi',
+  'syncParents', 'findTask', 'buildTree', 'fromApi', 'unfinishedFirst',
 ]))
 const homeCode = transpile(extract(homeSource, 'Home.ts', [
   'toggleKeyRow', 'countUnfinishedDescendants', 'loadTasks',
@@ -66,7 +66,7 @@ async function settle(rounds = 20) {
 function row(id, over = {}) {
   return {
     id, title: `任务${id}`, category: 'FEATURE', status: 'todo', priority: 'medium',
-    progress: 0, planDate: '', hours: 0, parentId: null, isKey: 0,
+    progress: 0, hours: 0, parentId: null, isKey: 0,
     taskScope: 'COMPANY', finishTime: '', children: [], ...over,
   }
 }
@@ -74,7 +74,7 @@ function row(id, over = {}) {
 /** 服务端行（ApiTask/TaskRow 形状，供 loadTasks 与核实回读） */
 function apiRow(id, over = {}) {
   return {
-    id, title: `任务${id}`, status: 0, priority: 2, progress: 0, planDate: null,
+    id, title: `任务${id}`, status: 0, priority: 2, progress: 0,
     actualHours: null, parentId: null, category: 'FEATURE', isKey: 0,
     taskScope: 'COMPANY', finishTime: null, createTime: null, ...over,
   }
@@ -208,7 +208,7 @@ function homeHarness({ rows = [], fetchRows, complete, confirmFn } = {}) {
   return { ctx, messages, completionCalls, confirmCtl, fetchCalls }
 }
 
-const TODAY = '2026-12-13'
+
 
 /* ════════ 1-3：首页今日聚焦完成 ════════ */
 
@@ -591,9 +591,9 @@ test('场景16 保存失败的编辑草稿在完成后仍然保留', async () =>
 /* ════════ 17-19：首页统计/补位/回读失败 ════════ */
 
 test('场景17 成功完成后首页重点任务自动补位', async () => {
-  const k1 = row(1, { isKey: 1, status: 0, planDate: '2026-12-13' })
-  const k2 = row(2, { isKey: 1, status: 0, planDate: '2026-12-14' })
-  const before = buildFocusTasks([k1, k2], TODAY)
+  const k1 = row(1, { isKey: 1, status: 0 })
+  const k2 = row(2, { isKey: 1, status: 0 })
+  const before = buildFocusTasks([k1, k2])
   assert.equal(before.items.length, 2, '完成前两个重点在列')
 
   const { ctx } = homeHarness({
@@ -602,7 +602,7 @@ test('场景17 成功完成后首页重点任务自动补位', async () => {
   })
   await ctx.toggleKeyRow(ctx.tasks.value[0])
 
-  const after = buildFocusTasks(ctx.tasks.value, TODAY)
+  const after = buildFocusTasks(ctx.tasks.value)
   assert.equal(after.items.length, 1, '已完成重点移出聚焦')
   assert.equal(after.items[0].id, 2, '后续符合条件的重点自动补位')
 })
@@ -699,7 +699,7 @@ test('场景21 完成操作不触发任何父级 PUT（统一走完成接口）'
 
 test('场景22 未参与操作的其他任务保持不变', async () => {
   const target = row(1)
-  const bystander = row(2, { title: '旁观任务', status: 'doing', progress: 40, isKey: 1, planDate: '2026-12-20' })
+  const bystander = row(2, { title: '旁观任务', status: 'doing', progress: 40, isKey: 1, category: 'FEATURE' })
   const { ctx } = harness({
     rows: [target, bystander],
     complete: async (id, completed) => ({
@@ -708,7 +708,7 @@ test('场景22 未参与操作的其他任务保持不变', async () => {
     }),
   })
   ctx.expandedIds.value.add(2)
-  ctx.pendingSaves.set(2, { planDate: '2026-12-25' })
+  ctx.pendingSaves.set(2, { category: 'BUG' })
 
   await ctx.toggleDone(target, true)
 
@@ -717,13 +717,44 @@ test('场景22 未参与操作的其他任务保持不变', async () => {
   assert.equal(bystander.status, 'doing')
   assert.equal(bystander.progress, 40)
   assert.equal(bystander.isKey, 1)
-  assert.equal(bystander.planDate, '2026-12-20')
+  assert.equal(bystander.category, 'FEATURE')
   assert.ok(ctx.expandedIds.value.has(2), '无关任务展开状态不变')
-  assert.deepEqual(ctx.pendingSaves.get(2), { planDate: '2026-12-25' }, '无关任务待保存字段不变')
+  assert.deepEqual(ctx.pendingSaves.get(2), { category: 'BUG' }, '无关任务待保存字段不变')
   assert.equal(ctx.findTask(2), bystander, '对象引用不变')
 })
 
 const doneState = id => ({ id, status: 2, progress: 100, finishTime: '2026-12-14T10:00:00' })
+
+test('分页前将已完成项移到全部未完成项之后，保留各组顺序和行引用', () => {
+  const { ctx } = harness()
+  const rows = Array.from({ length: 13 }, (_, i) =>
+    ctx.fromApi(apiRow(i + 1, { status: [2, 3, 1, 2][i] ?? 0 })))
+  const ordered = ctx.unfinishedFirst(rows)
+  assert.equal(ordered.slice(0, 10).map(t => t.id).join(), '2,3,5,6,7,8,9,10,11,12')
+  assert.equal(ordered.slice(10).map(t => t.id).join(), '13,1,4')
+  assert.equal(ordered[11], rows[0])
+  assert.equal(rows[0].id, 1)
+})
+
+test('同级子任务随完成和取消即时重排，孙任务始终跟随父行', async () => {
+  const { ctx } = harness({
+    complete: async (id, done) => ({ affectedTasks: done ? [doneState(id)] :
+      [{ id, status: 0, progress: 0, finishTime: null }] }),
+  })
+  const root = ctx.fromApi(apiRow(1))
+  const children = [2, 3, 4].map(id => ctx.fromApi(apiRow(id, { parentId: 1, status: id === 3 ? 2 : 0 })))
+  root.children = children
+  children[2].children = [ctx.fromApi(apiRow(5, { parentId: 4 }))]
+  ctx.tasks.value = [root]
+  const order = () => root.displayChildren.map(t => t.id).join()
+  assert.equal(order(), '2,4,3')
+  await ctx.toggleDone(children[0], true)
+  assert.equal(order(), '4,2,3')
+  assert.equal(root.displayChildren[0].children[0].id, 5)
+  await ctx.toggleDone(children[0], false)
+  assert.equal(order(), '2,4,3')
+  assert.equal(root.children.map(t => t.id).join(), '2,3,4')
+})
 
 for (const mode of ['timeout', 'noop']) {
   test(mode + ' 回读同步整棵目标子树和祖先，保留无关草稿', async () => {

@@ -540,7 +540,7 @@ class TaskTreeConcurrencyTest {
     }
 
     private static TaskCreateReq createReq(Long parentId, String scope) {
-        return new TaskCreateReq("并发子任务", null, null, null, null, null, null, parentId, null, null, scope);
+        return new TaskCreateReq("并发子任务", null, null, null, null, null, parentId, null, null, scope);
     }
 
     /** 后台线程执行一次服务调用，记录结果/异常，供主线程确定性等待 */

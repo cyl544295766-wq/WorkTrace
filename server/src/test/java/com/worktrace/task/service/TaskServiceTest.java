@@ -155,7 +155,7 @@ class TaskServiceTest {
     void updateWithoutScopeKeepsOriginalScope() {
         selectOneResult = task(7L, TaskScope.PERSONAL);
         BizTask updated = service.update(USER, new TaskUpdateReq(7L, "新标题", null, null, null,
-                null, null, null, null, null, null, null));
+                null, null, null, null, null, null));
         assertNotNull(updated);
         assertNull(updatedEntity.getTaskScope(), "普通更新不得写入 task_scope（未传 = 保留原值）");
     }
@@ -164,7 +164,7 @@ class TaskServiceTest {
     void updateRejectsScopeChange() {
         selectOneResult = task(7L, TaskScope.PERSONAL);
         BizException e = assertThrows(BizException.class, () -> service.update(USER,
-                new TaskUpdateReq(7L, null, null, null, null, null, null, null, null, null,
+                new TaskUpdateReq(7L, null, null, null, null, null, null, null, null,
                         TaskScope.COMPANY, null)));
         assertEquals(Result.BAD_REQUEST, e.getCode());
         assertTrue(e.getMessage().contains("迁移"), "改范围必须提示走整树迁移：" + e.getMessage());
@@ -175,7 +175,7 @@ class TaskServiceTest {
     void updateRejectsUnknownScopeValue() {
         selectOneResult = task(7L, TaskScope.COMPANY);
         BizException e = assertThrows(BizException.class, () -> service.update(USER,
-                new TaskUpdateReq(7L, null, null, null, null, null, null, null, null, null,
+                new TaskUpdateReq(7L, null, null, null, null, null, null, null, null,
                         "SHARED", null)));
         assertEquals(Result.BAD_REQUEST, e.getCode());
     }
@@ -186,14 +186,13 @@ class TaskServiceTest {
     void updateClearFieldsGeneratesSetNullAndKeepsUnsentFields() {
         selectOneResult = task(7L, TaskScope.COMPANY);
         BizTask updated = service.update(USER, new TaskUpdateReq(7L, null, null, null, null,
-                null, null, null, null, null, null, List.of("planDate", "actualHours")));
+                null, null, null, null, null, List.of("actualHours")));
         assertNotNull(updated);
         // 未提交字段只走实体（NOT_NULL 不写入）；清空字段必须落到 wrapper 的 SET NULL 子句
-        assertNull(updatedEntity.getPlanDate(), "未提交的字段不得由实体写入（未提交=保留）");
         assertNull(updatedEntity.getActualHours());
         String sqlSet = ((LambdaUpdateWrapper<?>) lastUpdateWrapper).getSqlSet();
         assertNotNull(sqlSet, "clearFields 必须生成 SET 子句");
-        assertTrue(sqlSet.contains("plan_date"), "清空计划日期应生成 SET plan_date：" + sqlSet);
+        assertFalse(sqlSet.contains("plan_date"), "不再改动历史计划日期：" + sqlSet);
         assertTrue(sqlSet.contains("actual_hours"), "清空工时应生成 SET actual_hours：" + sqlSet);
         assertTrue(lastUpdateWrapper.getSqlSegment().contains("user_id"), "清空同样必须限 userId");
     }
@@ -202,7 +201,7 @@ class TaskServiceTest {
     void updateRejectsUnknownClearField() {
         selectOneResult = task(7L, TaskScope.COMPANY);
         BizException e = assertThrows(BizException.class, () -> service.update(USER,
-                new TaskUpdateReq(7L, null, null, null, null, null, null, null, null, null,
+                new TaskUpdateReq(7L, null, null, null, null, null, null, null, null,
                         null, List.of("title"))));
         assertEquals(Result.BAD_REQUEST, e.getCode());
         assertTrue(e.getMessage().contains("清空"), "必须说明清空前缀问题：" + e.getMessage());
@@ -213,9 +212,7 @@ class TaskServiceTest {
     void updateRejectsClearWithValueConflict() {
         selectOneResult = task(7L, TaskScope.COMPANY);
         BizException e = assertThrows(BizException.class, () -> service.update(USER,
-                new TaskUpdateReq(7L, null, null, null, null, null,
-                        java.time.LocalDate.of(2026, 12, 3), null, null, null, null,
-                        List.of("planDate"))));
+                new TaskUpdateReq(7L, null, null, null, null, null, java.math.BigDecimal.ONE, null, null, null, List.of("actualHours"))));
         assertEquals(Result.BAD_REQUEST, e.getCode());
         assertTrue(e.getMessage().contains("冲突"), "既给值又清空必须提示冲突：" + e.getMessage());
         verify(mapper, never()).update(any(BizTask.class), any());
@@ -414,7 +411,7 @@ class TaskServiceTest {
     @Test
     void updateFirstTransitionToDoneStampsFinishTimeAndForcesProgress() {
         selectOneResult = task(7L, TaskScope.COMPANY); // status 0、finishTime null
-        service.update(USER, new TaskUpdateReq(7L, null, null, 2, null, null, null, null, null, null, null, null));
+        service.update(USER, new TaskUpdateReq(7L, null, null, 2, null, null, null, null, null, null, null));
         assertNotNull(updatedEntity.getFinishTime(), "首次转已完成必须打戳");
         assertEquals(100, updatedEntity.getProgress(), "已完成强制进度 100");
     }
@@ -426,7 +423,7 @@ class TaskServiceTest {
         old.setProgress(100);
         old.setFinishTime(LocalDateTime.of(2026, 12, 1, 10, 0, 0));
         selectOneResult = old;
-        service.update(USER, new TaskUpdateReq(7L, null, null, 2, null, null, null, null, null, null, null, null));
+        service.update(USER, new TaskUpdateReq(7L, null, null, 2, null, null, null, null, null, null, null));
         assertNull(updatedEntity.getFinishTime(), "重复保存已完成不得刷新完成时间（实体 null = 不写入）");
         String sqlSet = ((LambdaUpdateWrapper<?>) lastUpdateWrapper).getSqlSet();
         assertTrue(sqlSet == null || !sqlSet.contains("finish_time"),
@@ -440,7 +437,7 @@ class TaskServiceTest {
         old.setProgress(100);
         old.setFinishTime(LocalDateTime.of(2026, 12, 1, 10, 0, 0));
         selectOneResult = old;
-        service.update(USER, new TaskUpdateReq(7L, null, null, 0, null, null, null, null, null, null, null, null));
+        service.update(USER, new TaskUpdateReq(7L, null, null, 0, null, null, null, null, null, null, null));
         assertNull(updatedEntity.getFinishTime(), "移出完成：实体不打戳");
         String sqlSet = ((LambdaUpdateWrapper<?>) lastUpdateWrapper).getSqlSet();
         assertNotNull(sqlSet, "移出完成必须生成 SET 清空子句");
@@ -477,6 +474,6 @@ class TaskServiceTest {
     }
 
     private static TaskCreateReq create(Long parentId, String scope, Integer status, Integer progress) {
-        return new TaskCreateReq("新任务", null, status, progress, null, null, null, parentId, null, null, scope);
+        return new TaskCreateReq("新任务", null, status, progress, null, null, parentId, null, null, scope);
     }
 }

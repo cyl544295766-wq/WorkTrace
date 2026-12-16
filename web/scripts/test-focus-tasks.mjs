@@ -8,89 +8,50 @@ const source = readFileSync(new URL('../src/utils/focusTasks.ts', import.meta.ur
 const output = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
 }).outputText
-const { buildFocusTasks, taskDeadline } = await import(`data:text/javascript;base64,${Buffer.from(output).toString('base64')}`)
-const today = '2026-11-26'
-const row = (id, planDate = null, extra = {}) => ({ id, planDate, isKey: 1, status: 0, priority: 2, ...extra })
-const ids = summary => summary.items.map(task => task.id)
+const { buildFocusTasks } = await import(`data:text/javascript;base64,${Buffer.from(output).toString('base64')}`)
 
-test('only unfinished marked tasks are shown; total includes completed marked tasks', () => {
-  const result = buildFocusTasks([row(1), row(2, null, { status: 2 }), row(3, null, { isKey: 0 }), row(4, null, { status: 3 })], today)
-  assert.deepEqual(ids(result), [1, 4])
-  assert.equal(result.total, 3)
-  assert.equal(result.unfinished, 2)
-  assert.equal(result.remaining, 0)
+const row = (id, parentId = null, isKey = 1, status = 0, priority = 2) => ({ id, parentId, isKey, status, priority })
+const ids = (tasks, collapsed) => buildFocusTasks(tasks, collapsed).items.map(t => t.id)
+
+test('只将未完成重点作为入口，包含历史延期状态', () => {
+  assert.deepEqual(ids([row(1),row(2,null,0),row(3,null,1,2),row(4,null,1,3)]), [1,4])
 })
-
-test('overdue precedes today, future and unscheduled; only three are visible', () => {
-  const result = buildFocusTasks([row(1), row(2, '2026-12-01'), row(3, today), row(4, '2026-11-25')], today)
-  assert.deepEqual(ids(result), [4, 3, 2])
-  assert.equal(result.unfinished, 4)
-  assert.equal(result.remaining, 1)
+test('超过三条全部展示，按优先级和 id 排序', () => {
+  assert.deepEqual(ids([row(4),row(2),row(1),row(3),row(5,null,1,1,3)]), [5,1,2,3,4])
 })
-
-test('planned date precedes priority; equal dates use descending priority then ascending ID', () => {
-  const result = buildFocusTasks([
-    row(7, '2026-11-25', { priority: 3 }), row(5, '2026-11-25', { priority: 3 }),
-    row(2, '2026-11-25', { priority: 1 }), row(9, '2026-11-20', { priority: 1 }),
-  ], today)
-  assert.deepEqual(ids(result), [9, 5, 7])
+test('保留所有层级的非重点后代与完成时间', () => {
+  const list = buildFocusTasks([row(1),row(2,1,0),{...row(3,2,0,2),finishTime:'2026-12-16T11:01:00'}])
+  assert.deepEqual(list.items.map(t => t.depth),[0,1,2])
+  assert.equal(list.items[2].finishTime,'2026-12-16T11:01:00')
+  assert.equal(list.unfinished,1)
 })
-
-test('unscheduled tasks use the same priority and ID tie breakers', () => {
-  assert.deepEqual(ids(buildFocusTasks([row(4), row(8, null, { priority: 3 }), row(6, null, { priority: 3 })], today)), [6, 8, 4])
+test('父子同时重点不重复，统计仍按重点任务计数', () => {
+  const result = buildFocusTasks([row(2,1),row(1),row(3,1,1,2)])
+  assert.deepEqual(result.items.map(t=>t.id),[1,2,3])
+  assert.equal(result.total,3)
+  assert.equal(result.unfinished,2)
 })
-
-test('deadline labels distinguish overdue, today, tomorrow, future and no date', () => {
-  assert.deepEqual(taskDeadline('2026-11-24', today), { label: '已逾期 2 天', tone: 'overdue', daysUntil: -2 })
-  assert.equal(taskDeadline(today, today).label, '今日到期')
-  assert.equal(taskDeadline('2026-11-27', today).label, '明日到期')
-  assert.equal(taskDeadline('2026-12-01', today).label, '12-01')
-  assert.equal(taskDeadline('2027-01-01', today).label, '2027-01-01')
-  assert.equal(taskDeadline(null, today).label, '未设置日期')
+test('折叠不把重点后代提升为根，展开恢复', () => {
+  const tasks=[row(1),row(2,1),row(3,2),row(4)]
+  assert.deepEqual(ids(tasks,new Set([1])),[1,4])
+  assert.deepEqual(ids(tasks,new Set([2])),[1,2,4])
+  assert.deepEqual(ids(tasks),[1,2,3,4])
 })
-
-test('calendar calculations handle leap days, year boundaries and daylight-saving boundaries', () => {
-  assert.equal(taskDeadline('2024-02-29', '2024-03-01').label, '已逾期 1 天')
-  assert.equal(taskDeadline('2027-01-01', '2026-12-31').label, '明日到期')
-  assert.equal(taskDeadline('2026-03-07', '2026-03-09').label, '已逾期 2 天')
+test('非重点祖先下的重点子任务独立展示',()=>assert.deepEqual(ids([row(1,null,0),row(2,1),row(3,1,0)]),[2]))
+test('已完成重点入口移除，未完成的重点子任务独立保留',()=>assert.deepEqual(ids([row(1,null,1,2),row(2,1)]),[2]))
+test('无重点与重点全完成分别统计',()=>{
+  assert.equal(buildFocusTasks([row(1,null,0)]).total,0)
+  assert.equal(buildFocusTasks([row(1,null,1,2)]).total,1)
+  assert.equal(ids([row(1,null,1,2)]).length,0)
 })
-
-test('invalid or missing planned dates never produce NaN or a false overdue label', () => {
-  for (const value of [null, '', '2026-02-30', 'not-a-date', '2026-1-1']) {
-    assert.equal(taskDeadline(value, today).tone, 'unscheduled')
-  }
+test('缺失父任务及异常环不会漏掉重点或死循环',()=>assert.deepEqual(ids([row(1,2),row(2,1),row(3,999)]),[1,2,3]))
+test('深树不递归且不截断',()=>{
+  const tasks=Array.from({length:12000},(_,i)=>row(i+1,i||null,i===0?1:0))
+  assert.equal(buildFocusTasks(tasks).items.at(-1).depth,11999)
 })
-
-test('completion removes the task and fills the third position without cancelling its key flag', () => {
-  const tasks = [row(1, '2026-11-24'), row(2, '2026-11-25'), row(3, today), row(4, '2026-11-27')]
-  assert.deepEqual(ids(buildFocusTasks(tasks, today)), [1, 2, 3])
-  tasks[0].status = 2 // 模拟服务端确认后的回读
-  const result = buildFocusTasks(tasks, today)
-  assert.deepEqual(ids(result), [2, 3, 4])
-  assert.equal(result.total, 4)
-  assert.equal(result.unfinished, 3)
-  assert.equal(tasks[0].isKey, 1)
-})
-
-test('all completed and no marked tasks have distinguishable counts', () => {
-  const allDone = buildFocusTasks([row(1, null, { status: 2 }), row(2, null, { status: 2 })], today)
-  assert.deepEqual(ids(allDone), [])
-  assert.equal(allDone.total, 2)
-  assert.equal(allDone.unfinished, 0)
-  assert.equal(buildFocusTasks([], today).total, 0)
-})
-
-test('view generation does not mutate the input, state or key flags', () => {
-  const tasks = [row(4, '2026-11-25'), row(1, today, { status: 3 }), row(9)]
-  const before = structuredClone(tasks)
-  buildFocusTasks(tasks, today)
-  assert.deepEqual(tasks, before)
-  assert.equal(Object.hasOwn(tasks[0], 'deadline'), false)
-})
-
-test('the next calendar day updates urgency without changing business status', () => {
-  const task = row(1, today)
-  assert.equal(buildFocusTasks([task], today).items[0].deadline.tone, 'today')
-  assert.equal(buildFocusTasks([task], '2026-11-27').items[0].deadline.label, '已逾期 1 天')
-  assert.equal(task.status, 0)
+test('不改写原始数据，历史日期不影响顺序',()=>{
+  const tasks=[row(2),{...row(3),planDate:'1990-01-01'}]
+  const copy=structuredClone(tasks)
+  assert.deepEqual(ids(tasks),[2,3])
+  assert.deepEqual(tasks,copy)
 })

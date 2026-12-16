@@ -94,7 +94,7 @@ class InsightServiceTest {
 
     private void expectValid() throws Exception {
         model.expect(requestTo(URL)).andRespond(withSuccess(response("优先推进关键事项",
-                "先核对逾期原因，再安排高优任务", "明确负责人与处理计划"), MediaType.APPLICATION_JSON));
+                "先核对工作进展，再安排高优任务", "明确负责人与处理计划"), MediaType.APPLICATION_JSON));
     }
 
     @Test
@@ -107,7 +107,7 @@ class InsightServiceTest {
             assertTrue(prompt.contains("首页待处理（含延期）18"));
             assertTrue(prompt.contains("近 7 天新增 6"));
             assertTrue(prompt.contains("今日新增 1"));
-        }).andRespond(withSuccess(response("优先推进关键事项", "先核对逾期原因，再安排高优任务",
+        }).andRespond(withSuccess(response("优先推进关键事项", "先核对工作进展，再安排高优任务",
                 "明确负责人与处理计划"), MediaType.APPLICATION_JSON));
 
         InsightVO result = service.getWorkInsight(1L, "COMPANY", false);
@@ -127,11 +127,11 @@ class InsightServiceTest {
     @ValueSource(strings = {"新增需求110条积压", "仍有一百一十项积压", "完成率为99%", "已有23项完成", "仍有１１０项积压"})
     void rejectsModelQuantitiesInsteadOfReusingCategoryOrWrongMetric(String text) throws Exception {
         model.expect(requestTo(URL)).andRespond(withSuccess(response("需要关注工作节奏", text,
-                "优先处理逾期任务"), MediaType.APPLICATION_JSON));
+                "优先处理重点任务"), MediaType.APPLICATION_JSON));
         InsightVO result = service.getWorkInsight(1L, "COMPANY", false);
         assertEquals(InsightVO.SOURCE_RULES, result.source());
         assertTrue(result.para().contains("已完成92项，未完成23项"));
-        assertTrue(result.para().contains("逾期11项"));
+        assertFalse(result.para().contains("逾期"));
         assertFalse(result.para().contains(text));
         model.verify(); // 无额外模型重试
     }
@@ -149,7 +149,7 @@ class InsightServiceTest {
         Fixture f = fixtures.get(1L);
         f.done = 114;
         f.doing = 1;
-        f.delayed = f.overdue = f.highPending = 0;
+        f.delayed = f.highPending = 0;
         f.categoryUnfinished = 1;
         model.expect(requestTo(URL)).andRespond(withSuccess(response("需要关注工作节奏", "新增需求110条积压",
                 "优先核对待办事项"), MediaType.APPLICATION_JSON));
@@ -175,7 +175,7 @@ class InsightServiceTest {
     void allCompletedDoesNotBecomeBacklog() throws Exception {
         Fixture f = fixtures.get(1L);
         f.done = f.total;
-        f.doing = f.delayed = f.overdue = f.highPending = f.categoryUnfinished = 0;
+        f.doing = f.delayed = f.highPending = f.categoryUnfinished = 0;
         model.expect(requestTo(URL)).andRespond(withSuccess(response("需要关注任务积压", "仍有110项积压",
                 "优先清理积压任务"), MediaType.APPLICATION_JSON));
         InsightVO result = service.getWorkInsight(1L, "COMPANY", false);
@@ -190,7 +190,7 @@ class InsightServiceTest {
     @Test
     void emptyTasksNeverCallModel() {
         Fixture f = fixtures.get(1L);
-        f.total = f.done = f.doing = f.delayed = f.overdue = f.highPending = f.todayNew = f.keyTasks = 0;
+        f.total = f.done = f.doing = f.delayed = f.highPending = f.todayNew = f.keyTasks = 0;
         InsightVO result = service.getWorkInsight(1L, "COMPANY", false);
         assertEquals(InsightVO.SOURCE_RULES, result.source());
         assertTrue(result.para().contains("共0项，已完成0项，未完成0项"));
@@ -253,7 +253,7 @@ class InsightServiceTest {
     void failedRefreshCannotResurrectOldCacheAndRulesAreNotCached() throws Exception {
         expectValid();
         model.expect(requestTo(URL)).andRespond(withSuccess(response("需要关注工作节奏", "积压110项任务",
-                "请优先处理逾期任务"), MediaType.APPLICATION_JSON));
+                "请优先处理重点任务"), MediaType.APPLICATION_JSON));
         expectValid();
         InsightVO first = service.getWorkInsight(1L, "COMPANY", false);
         assertEquals(InsightVO.SOURCE_RULES, service.getWorkInsight(1L, "COMPANY", true).source());
@@ -295,7 +295,6 @@ class InsightServiceTest {
         int done = 92;
         int doing = 5;
         int delayed = 2;
-        int overdue = 11;
         int highPending = 2;
         int todayNew = 1;
         int keyTasks = 4;
@@ -304,8 +303,8 @@ class InsightServiceTest {
 
         Map<String, Object> aggregate() {
             return Map.ofEntries(Map.entry("total", total), Map.entry("done_cnt", done),
-                    Map.entry("doing_cnt", doing), Map.entry("delayed_cnt", delayed), Map.entry("overdue", overdue),
-                    Map.entry("due_today", 1), Map.entry("due_week", 3), Map.entry("high_pending", highPending),
+                    Map.entry("doing_cnt", doing), Map.entry("delayed_cnt", delayed),
+                    Map.entry("high_pending", highPending),
                     Map.entry("key_tasks", keyTasks), Map.entry("done_last7", 10), Map.entry("done_prev7", 82),
                     Map.entry("new_last7", 6), Map.entry("today_new", todayNew), Map.entry("progress_sum", 9280));
         }

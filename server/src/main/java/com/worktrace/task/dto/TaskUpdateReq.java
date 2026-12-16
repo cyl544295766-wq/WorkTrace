@@ -7,7 +7,6 @@ import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 
 import java.math.BigDecimal;
-import java.time.LocalDate;
 import java.util.List;
 
 /**
@@ -37,8 +36,6 @@ public record TaskUpdateReq(
         @Max(value = 3, message = "优先级取值 1-3")
         Integer priority,
 
-        LocalDate planDate,
-
         BigDecimal actualHours,
 
         /** 业务分类（空=不修改；层级 parentId 创建后不可变，需换父请删除重建） */
@@ -62,7 +59,7 @@ public record TaskUpdateReq(
          * 明确清空的字段列表（空/null=不执行任何清空）。
          *
          * <p>与「字段未提交」的区别：未提交（null）= 保留原值；列入本列表 = 把该列写成 NULL。
-         * 白名单：planDate（计划日期）、actualHours（实际工时）；白名单外的字段名 400 拒绝，
+         * 白名单：actualHours（实际工时）；白名单外的字段名 400 拒绝，
          * 不静默忽略。同一字段既给了非空值又要求清空 → 400（语义冲突）。
          */
         List<String> clearFields

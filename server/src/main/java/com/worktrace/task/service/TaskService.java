@@ -94,7 +94,6 @@ public class TaskService {
         // 进度默认 0；直接建成已完成 → 100（与 update 的状态联动规则一致）
         task.setProgress(req.status() != null && req.status() == 2
                 ? 100 : (req.progress() == null ? 0 : req.progress()));
-        task.setPlanDate(req.planDate());
         task.setActualHours(req.actualHours());
         task.setCategory(req.category() == null || req.category().isBlank()
                 ? DEFAULT_CATEGORY : req.category());
@@ -202,7 +201,7 @@ public class TaskService {
 
     /**
      * 部分更新（仅本人）。DTO 为 null 的字段不写入（MP 按 NOT_NULL 生成 SET）——
-     * 「未提交 = 保留原值」；明确清空走 {@code clearFields}（白名单 planDate/actualHours，
+     * 「未提交 = 保留原值」；明确清空走 {@code clearFields}（白名单 actualHours，
      * 由 {@link #applyClearFields} 生成 SET NULL；未知字段名或与值冲突一律 400）。
      *
      * <p>完成时间 finish_time 为派生字段：状态首次变为已完成(2)时打当前时间戳
@@ -213,7 +212,7 @@ public class TaskService {
      */
     /**
      * 部分更新（仅本人）。DTO 为 null 的字段不写入（MP 按 NOT_NULL 生成 SET）——
-     * 「未提交 = 保留原值」；明确清空走 {@code clearFields}（白名单 planDate/actualHours，
+     * 「未提交 = 保留原值」；明确清空走 {@code clearFields}（白名单 actualHours，
      * 由 {@link #applyClearFields} 生成 SET NULL；未知字段名或与值冲突一律 400）。
      *
      * <p><b>B2 完成语义收口</b>：带 status 的更新在 {@link TaskTreeLocks#lockTree} 锁内判定迁移——
@@ -299,7 +298,6 @@ public class TaskService {
         upd.setStatus(req.status());
         upd.setPriority(req.priority());
         upd.setProgress(req.progress());
-        upd.setPlanDate(req.planDate());
         upd.setActualHours(req.actualHours());
         if (req.category() != null && !req.category().isBlank()) {
             upd.setCategory(req.category());
@@ -513,10 +511,10 @@ public class TaskService {
         });
     }
 
-    /** 完成类操作的非状态字段（标题/优先级/日期等 + clearFields）；无字段则跳过 */
+    /** 完成类操作的非状态字段（标题/优先级/工时等 + clearFields）；无字段则跳过 */
     private void applyOtherFields(Long userId, TaskUpdateReq req, LocalDateTime now) {
         boolean any = req.title() != null || req.content() != null || req.priority() != null
-                || req.planDate() != null || req.actualHours() != null || req.isKey() != null
+                || req.actualHours() != null || req.isKey() != null
                 || (req.category() != null && !req.category().isBlank())
                 || (req.clearFields() != null && !req.clearFields().isEmpty());
         if (!any) {
@@ -526,7 +524,6 @@ public class TaskService {
         upd.setTitle(req.title());
         upd.setContent(req.content());
         upd.setPriority(req.priority());
-        upd.setPlanDate(req.planDate());
         upd.setActualHours(req.actualHours());
         if (req.category() != null && !req.category().isBlank()) {
             upd.setCategory(req.category());
@@ -561,13 +558,6 @@ public class TaskService {
         }
         for (String field : req.clearFields()) {
             switch (field) {
-                case "planDate" -> {
-                    if (req.planDate() != null) {
-                        throw new BizException(Result.BAD_REQUEST,
-                                "字段 planDate 同时提供了值与清空声明，语义冲突");
-                    }
-                    wrapper.set(BizTask::getPlanDate, null);
-                }
                 case "actualHours" -> {
                     if (req.actualHours() != null) {
                         throw new BizException(Result.BAD_REQUEST,
@@ -576,7 +566,7 @@ public class TaskService {
                     wrapper.set(BizTask::getActualHours, null);
                 }
                 default -> throw new BizException(Result.BAD_REQUEST,
-                        "不支持清空的字段：" + field + "（仅支持 planDate、actualHours）");
+                        "不支持清空的字段：" + field + "（仅支持 actualHours）");
             }
         }
     }
@@ -599,8 +589,9 @@ public class TaskService {
         LambdaQueryWrapper<BizTask> wrapper = wrapsOwned(userId)
                 .eq(BizTask::getTaskScope, TaskScope.normalize(req.taskScope()))
                 .eq(req.status() != null, BizTask::getStatus, req.status())
-                .ge(req.startDate() != null, BizTask::getPlanDate, req.startDate())
-                .le(req.endDate() != null, BizTask::getPlanDate, req.endDate())
+                .eq(req.startDate() != null || req.endDate() != null, BizTask::getStatus, 2)
+                .ge(req.startDate() != null, BizTask::getFinishTime, req.startDate())
+                .lt(req.endDate() != null, BizTask::getFinishTime, req.endDate() == null ? null : req.endDate().plusDays(1))
                 .orderByDesc(BizTask::getCreateTime)
                 .orderByDesc(BizTask::getId);
 

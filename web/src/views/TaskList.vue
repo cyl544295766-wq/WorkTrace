@@ -57,17 +57,17 @@ interface Task {
   status: TaskStatus
   priority: TaskPriority
   progress: number // 0-100：叶子任务手动维护；父任务展示时按子任务均值派生
-  planDate: string // YYYY-MM-DD
   hours: number
   parentId: number | null // NULL=顶层大任务（组树用）
   isKey: number // 重点标记 1=重点（首页「重点任务」卡） 0=普通
   taskScope: TaskScope // 任务范围（当前列表内全部同范围）
   finishTime: string // 完成时间（后端派生），'' = 未完成
   children: Task[]
+  readonly displayChildren: Task[]
 }
 
 /** 可内联编辑的字段（进度走滑块的 preview/commit 专用链路，不进内联编辑） */
-type TaskField = 'title' | 'category' | 'status' | 'priority' | 'planDate'
+type TaskField = 'title' | 'category' | 'status' | 'priority'
 
 /* ── 枚举显示 / 编辑器选项 ─────────────────── */
 const STATUS_OPTIONS: { value: TaskStatus; label: string }[] = [
@@ -84,7 +84,7 @@ const STATUS_LABEL: Record<TaskStatus, string> = {
   todo: '待处理',
   doing: '进行中',
   done: '已完成',
-  delayed: '已逾期',
+  delayed: '已延期',
 }
 const STATUS_TYPE: Record<TaskStatus, 'warning' | 'primary' | 'success' | 'danger'> = {
   todo: 'warning',
@@ -155,18 +155,8 @@ function goReport(): void {
   router.push('/reports')
 }
 
-/* ── 小屏适配：窄视口自动收起次要列（≤1440 隐藏完成时间），
- * matchMedia 断点驱动，v-if 摘除列让 el-table 正常重排，不裁数据只收 UI ── */
-const mqlHideFinish = window.matchMedia('(max-width: 1440px)')
-const hideFinishCol = ref(mqlHideFinish.matches)
-const syncBreaks = (): void => {
-  hideFinishCol.value = mqlHideFinish.matches
-}
-syncBreaks()
-mqlHideFinish.addEventListener('change', syncBreaks)
 onBeforeUnmount(() => {
   disposed = true // B1：页面已卸载——迟到的删除回调不再改动视图/弹提示
-  mqlHideFinish.removeEventListener('change', syncBreaks)
 })
 /** 页面是否已卸载（B1 删除竞态保护：卸载后的迟到响应不得再碰状态） */
 let disposed = false
@@ -182,7 +172,6 @@ interface ApiTask {
   status: number // 0待办 1进行中 2已完成 3已延期
   priority: number // 1低 2中 3高
   progress: number // 0-100
-  planDate: string | null // YYYY-MM-DD
   actualHours: number | null
   parentId: number | null
   category: string | null
@@ -194,7 +183,18 @@ interface ApiTask {
 const STATUS_TO_API: Record<TaskStatus, number> = { todo: 0, doing: 1, done: 2, delayed: 3 }
 const PRIORITY_TO_API: Record<TaskPriority, number> = { low: 1, medium: 2, high: 3 }
 
-/** 后端行 → 视图模型（后端 3=已延期 前端暂无该展示态，归入待办；UI 也不会产生 3） */
+/** 同级内稳定分组，保留原始顺序和行引用，取消完成后能回到原位置。 */
+function unfinishedFirst(rows: Task[]): Task[] {
+  const active: Task[] = []
+  const completed: Task[] = []
+  for (const row of rows) {
+    if (row.status === 'done') completed.push(row)
+    else active.push(row)
+  }
+  return active.concat(completed)
+}
+
+/** 后端行 → 视图模型，保留历史延期状态 */
 function fromApi(r: ApiTask): Task {
   const status: TaskStatus =
     r.status === 1 ? 'doing' : r.status === 2 ? 'done' : r.status === 3 ? 'delayed' : 'todo'
@@ -207,13 +207,15 @@ function fromApi(r: ApiTask): Task {
     status,
     priority,
     progress: r.progress ?? 0,
-    planDate: r.planDate ?? '',
     hours: r.actualHours ?? 0,
     parentId: r.parentId,
     isKey: r.isKey ?? 0,
     taskScope: r.taskScope || 'COMPANY',
     finishTime: r.finishTime ?? '',
     children: [],
+    get displayChildren(): Task[] {
+      return unfinishedFirst(this.children)
+    },
   }
 }
 
@@ -225,7 +227,7 @@ function fmtTime(s: string): string {
 /** 可持久化字段集合：快照基线与待保存补丁共用（逐字段比较，避免拼接串产生歧义 diff） */
 type SavedRow = Pick<
   Task,
-  'title' | 'category' | 'status' | 'priority' | 'progress' | 'planDate' | 'hours' | 'isKey'
+  'title' | 'category' | 'status' | 'priority' | 'progress' | 'hours' | 'isKey'
 >
 
 /** 当前行的可持久化字段值（diff 基线） */
@@ -236,7 +238,6 @@ function savedFields(t: Task): SavedRow {
     status: t.status,
     priority: t.priority,
     progress: t.progress,
-    planDate: t.planDate,
     hours: t.hours,
     isKey: t.isKey,
   }
@@ -262,7 +263,6 @@ function changedFields(t: Task, baseline?: SavedRow): Partial<SavedRow> | null {
   if (t.status !== baseline.status) diff.status = t.status
   if (t.priority !== baseline.priority) diff.priority = t.priority
   if (t.progress !== baseline.progress) diff.progress = t.progress
-  if (t.planDate !== baseline.planDate) diff.planDate = t.planDate
   if (t.hours !== baseline.hours) diff.hours = t.hours
   if (t.isKey !== baseline.isKey) diff.isKey = t.isKey
   return Object.keys(diff).length > 0 ? diff : null
@@ -273,7 +273,6 @@ function changedFields(t: Task, baseline?: SavedRow): Partial<SavedRow> | null {
  * （实测：页面显示高优先级、库里存成低优先级）。新规则：
  *  1) 同一任务的保存按提交顺序排队（saveChains），不同任务保持并发；
  *  2) 只提交相对快照真正变化的字段（补丁）——未提交字段服务端按 NOT_NULL 保留原值；
- *     planDate 被清空时带 clearFields 显式声明，区分「未提交」与「清空」；
  *  3) 请求体在发送时定格；确认时只清除与已发送值相等的字段——飞行期间用户又改过的
  *     值仍留在待保存，不被误标为已保存；
  *  4) 失败不整页 reload：字段留在 pendingSaves、行打「未保存」徽标可点击重试，
@@ -386,7 +385,7 @@ async function flushTaskSave(id: number, epoch: number): Promise<{ id: number; o
   }
 }
 
-/** 组装补丁请求体：只含待保存字段；planDate 清空用 clearFields 显式声明（区别于未提交） */
+/** 组装补丁请求体：只含待保存字段 */
 function buildUpdateBody(id: number, p: Partial<SavedRow>): Record<string, unknown> {
   const body: Record<string, unknown> = { id }
   if (p.title !== undefined) body.title = p.title
@@ -394,14 +393,6 @@ function buildUpdateBody(id: number, p: Partial<SavedRow>): Record<string, unkno
   if (p.status !== undefined) body.status = STATUS_TO_API[p.status]
   if (p.priority !== undefined) body.priority = PRIORITY_TO_API[p.priority]
   if (p.progress !== undefined) body.progress = p.progress
-  if (p.planDate !== undefined) {
-    if (p.planDate) {
-      body.planDate = p.planDate
-    } else {
-      body.planDate = null
-      body.clearFields = ['planDate'] // 明确清空（null 本身是「未提交」语义）
-    }
-  }
   if (p.hours !== undefined) body.actualHours = p.hours
   if (p.isKey !== undefined) body.isKey = p.isKey
   return body
@@ -549,17 +540,26 @@ function buildTree(items: Task[]): Task[] {
 }
 onMounted(loadTasks)
 
-/* ── 顶部筛选：状态 + 日期范围 ── */
+/* ── 顶部筛选：状态 + 完成日期范围 ── */
 const statusFilter = ref('')
 const dateRange = ref<string[] | null>(null)
-const filteredTasks = computed(() =>
-  tasks.value.filter((t) => {
-    if (statusFilter.value && t.status !== statusFilter.value) return false
-    const range = dateRange.value
-    if (range && range.length === 2 && (t.planDate < range[0] || t.planDate > range[1])) return false
-    return true
-  }),
-)
+// 按完成日期筛选时平铺命中行，避免未完成父任务挡住已完成子任务。保留原对象以供编辑和级联。
+const byFinishTime = computed(() => dateRange.value?.length === 2)
+function completedInRange(roots: Task[], range: string[]) {
+  const matches: Task[] = []
+  const stack = [...roots].reverse()
+  while (stack.length) {
+    const row = stack.pop()!
+    const day = row.finishTime.slice(0, 10)
+    if (row.status === 'done' && day && day >= range[0]! && day <= range[1]!) matches.push(row)
+    for (let i = row.children.length - 1; i >= 0; i--) stack.push(row.children[i]!)
+  }
+  return matches
+}
+const filteredTasks = computed(() => {
+  const rows = byFinishTime.value ? completedInRange(tasks.value, dateRange.value!) : tasks.value
+  return unfinishedFirst(rows.filter(t => !statusFilter.value || t.status === statusFilter.value))
+})
 function resetFilter(): void {
   statusFilter.value = ''
   dateRange.value = null
@@ -576,7 +576,7 @@ const statSummary = computed(() => {
       total += 1
       if (t.parentId != null) sub += 1
       if (t.status === 'done') done += 1
-      walk(t.children)
+      if (!byFinishTime.value) walk(t.children)
     })
   walk(filteredTasks.value)
   return { total, sub, done }
@@ -593,7 +593,7 @@ const statCards = computed(() => {
       if (t.status === 'doing') counts.doing += 1
       else if (t.status === 'done') counts.done += 1
       else counts.todo += 1
-      walk(t.children)
+      if (!byFinishTime.value) walk(t.children)
     })
   walk(filteredTasks.value)
   return [
@@ -620,7 +620,7 @@ const tabCounts = computed(() => {
       else if (t.status === 'done') c.done += 1
       else if (t.status === 'delayed') c.delayed += 1
       else c.todo += 1
-      walk(t.children)
+      if (!byFinishTime.value) walk(t.children)
     })
   walk(tasks.value)
   return c
@@ -632,7 +632,7 @@ const TAB_DEFS = [
   { value: 'todo', label: '待处理', key: 'todo' },
   { value: 'doing', label: '进行中', key: 'doing' },
   { value: 'done', label: '已完成', key: 'done' },
-  { value: 'delayed', label: '已逾期', key: 'delayed' },
+  { value: 'delayed', label: '已延期', key: 'delayed' },
 ] as const
 
 /** 搜索（纯展示过滤）：标题命中，或任一子任务标题命中（保持父节点可见） */
@@ -641,7 +641,7 @@ const visibleTasks = computed(() => {
   const q = searchText.value.trim().toLowerCase()
   if (!q) return filteredTasks.value
   const hit = (t: Task): boolean =>
-    (t.title ?? '').toLowerCase().includes(q) || t.children.some(hit)
+    (t.title ?? '').toLowerCase().includes(q) || (!byFinishTime.value && t.children.some(hit))
   return filteredTasks.value.filter(hit)
 })
 
@@ -689,7 +689,7 @@ const filterChips = computed<FilterChip[]>(() => {
   if (range && range.length === 2) {
     chips.push({
       key: 'date',
-      label: `计划日期：${range[0]} ~ ${range[1]}`,
+      label: `完成时间：${range[0]} ~ ${range[1]}`,
       clear: () => (dateRange.value = null),
     })
   }
@@ -1278,22 +1278,11 @@ async function commitField(row: Task, field: TaskField, value: unknown): Promise
     case 'priority':
       row.priority = value as TaskPriority
       break
-    case 'planDate':
-      row.planDate = String(value ?? '')
-      break
   }
   editing.value = null
   await persistDiff(before) // 只回写本行补丁（服务端对状态迁移自行派生祖先，见 update）
   // B2：状态迁移可能让服务端回退祖先（如手动移出完成）——本地镜像显示，绝不 PUT 父状态
   if (field === 'status') syncParents(tasks.value)
-}
-
-/** 今日本地日期（YYYY-MM-DD）：新任务默认计划日期 */
-function today(): string {
-  const d = new Date()
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${d.getFullYear()}-${m}-${day}`
 }
 
 /* ── 新增：addTask(顶级) / addTask(选中行 id) 加为子任务（先 POST 落库拿真 id） ── */
@@ -1310,7 +1299,6 @@ async function addTask(parentId: number | null): Promise<void> {
     status: 0,
     priority: 1, // 默认低优先级
     progress: 0, // 进度由用户后续手动拖动维护
-    planDate: today(), // 默认计划日期 = 今日
     actualHours: 0,
     parentId,
     isKey: 0,
@@ -1914,7 +1902,7 @@ async function batchDelete(): Promise<void> {
             <el-option v-for="o in STATUS_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
           </el-select>
         </el-form-item>
-        <el-form-item label="计划日期">
+        <el-form-item label="完成时间">
           <el-date-picker
             v-model="dateRange"
             type="daterange"
@@ -2016,7 +2004,7 @@ async function batchDelete(): Promise<void> {
         ref="tableRef"
         :data="pagedTasks"
         row-key="id"
-        :tree-props="{ children: 'children' }"
+        :tree-props="{ children: byFinishTime ? 'noChildren' : 'displayChildren' }"
         :row-class-name="rowClassName"
         highlight-current-row
         style="width: 100%"
@@ -2043,7 +2031,7 @@ async function batchDelete(): Promise<void> {
               v-model="titleDraft"
               size="small"
               placeholder="输入任务标题"
-              :style="{ marginLeft: `${(rowDepth.get((row as Task).id) ?? 0) * 64}px` }"
+              :style="{ marginLeft: `${byFinishTime ? 0 : (rowDepth.get((row as Task).id) ?? 0) * 64}px` }"
               @update:model-value="(v) => (titleDraft = String(v))"
               @keyup.enter="commitField(row as Task, 'title', titleDraft)"
               @blur="commitField(row as Task, 'title', titleDraft)"
@@ -2056,10 +2044,10 @@ async function batchDelete(): Promise<void> {
             >
               <div class="task-title">
                 <!-- 层级缩进占位：深度 × 64px（EP 原生缩进渲染在首列、不位移标题，此处自制） -->
-                <span class="tree-indent" :style="{ width: `${(rowDepth.get((row as Task).id) ?? 0) * 64}px` }" />
+                <span class="tree-indent" :style="{ width: `${byFinishTime ? 0 : (rowDepth.get((row as Task).id) ?? 0) * 64}px` }" />
                 <!-- 展开箭头：有子任务才显示（EP 原生箭头深层会被标题盖住，自制接管） -->
                 <span
-                  v-if="(row as Task).children.length > 0"
+                  v-if="!byFinishTime && (row as Task).children.length > 0"
                   class="tree-toggle"
                   :class="{ 'is-expanded': expandedIds.has((row as Task).id) }"
                   @click.stop="toggleExpand(row as Task)"
@@ -2154,7 +2142,7 @@ async function batchDelete(): Promise<void> {
               @click.stop
             >
               <el-option v-for="o in STATUS_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
-              <!-- 当前值不在下拉集中（如已逾期）：合成一项保证能显示、可原样提交 -->
+              <!-- 当前值不在下拉集中（如已延期）：合成一项保证能显示、可原样提交 -->
               <el-option
                 v-if="row.status && !STATUS_OPTIONS.some((o) => o.value === row.status)"
                 :value="row.status"
@@ -2209,27 +2197,8 @@ async function batchDelete(): Promise<void> {
           </template>
         </el-table-column>
 
-        <!-- 计划日期 -->
-        <el-table-column label="计划日期" width="128" align="center">
-          <template #default="{ row }">
-            <el-date-picker
-              v-if="isEditing(row as Task, 'planDate')"
-              :model-value="row.planDate"
-              type="date"
-              value-format="YYYY-MM-DD"
-              size="small"
-              style="width: 130px"
-              @update:model-value="(v) => commitField(row as Task, 'planDate', v)"
-              @click.stop
-            />
-            <span v-else class="cell-editable" @click="startEdit(row as Task, 'planDate')">
-              {{ row.planDate || '—' }}
-            </span>
-          </template>
-        </el-table-column>
-
-        <!-- 完成时间：后端派生（状态→已完成时打戳，移出清空），只读展示；窄视口收起 -->
-        <el-table-column v-if="!hideFinishCol" label="完成时间" width="140" align="center">
+        <!-- 完成时间：后端派生（状态→已完成时打戳，移出清空），只读展示 -->
+        <el-table-column label="完成时间" width="140" align="center">
           <template #default="{ row }">
             <span :class="{ 'finish-time': (row as Task).finishTime }">
               {{ fmtTime((row as Task).finishTime) || '—' }}

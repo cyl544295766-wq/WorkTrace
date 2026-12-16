@@ -22,7 +22,6 @@ export interface TaskRow {
   status: number // 0待办 1进行中 2已完成 3已延期
   priority: number // 1低 2中 3高
   progress: number // 0-100
-  planDate: string | null // YYYY-MM-DD
   actualHours: number | null
   parentId: number | null
   category: string | null
