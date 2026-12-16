@@ -9,7 +9,7 @@ import ts from 'typescript'
 const source = readFileSync(new URL('../src/views/TaskList.vue', import.meta.url), 'utf8')
   .split('<script setup lang="ts">')[1].split('</script>')[0]
 const ast = ts.createSourceFile('TaskList.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
-const names = ['loadTasks', 'switchScope', 'addTask', 'reapplyPendingSaves']
+const names = ['loadTasks', 'switchScope', 'addTask', 'saveChildren', 'apiErrorCode', 'reapplyPendingSaves']
 const declarations = names.map(name => {
   const node = ast.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name)
   assert.ok(node, `组件函数 ${name} 必须存在`)
@@ -37,7 +37,8 @@ function row(id, scope, parentId = null) {
 function harness({ post, fetchRows = async () => [], persist = async () => {}, flush = async () => {} } = {}) {
   const sent = []
   const ctx = vm.createContext({
-    console,
+    console, disposed: false, byFinishTime: { value: false }, collapsingIds: { value: new Set() },
+    composer: { value: null }, composerInline: { value: true }, nextTick: async () => {}, ElMessage: {success() {}, warning() {}},
     scopeVersion: 0, confirmedSaveVersion: 0, scopeSwitchGuard: createLatestGuard(), loadGuard: createLatestGuard(),
     taskScope: { value: 'COMPANY' }, tasks: { value: [] }, loading: { value: false },
     loadFailed: { value: false }, loadErrorMsg: { value: '' },
@@ -66,17 +67,17 @@ function harness({ post, fetchRows = async () => [], persist = async () => {}, f
   return { ctx, sent }
 }
 
-test('当前范围创建成功后仍正常插入、选中并编辑，子任务不提交独立范围', async () => {
+test('当前范围创建成功后直接插入完整标题，子任务不提交独立范围', async () => {
   const parent = row(10, 'PERSONAL')
   const { ctx, sent } = harness({ post: async () => row(11, 'PERSONAL', 10) })
   ctx.taskScope.value = 'PERSONAL'
   ctx.tasks.value = [parent]
-  await ctx.addTask(10)
+  await ctx.addTask(10, "测试")
   assert.equal(parent.children[0].id, 11)
   assert.equal(sent[0].parentId, 10)
   assert.equal(Object.hasOwn(sent[0], 'taskScope'), false)
-  assert.equal(ctx.selectedId.value, 10)
-  assert.equal(ctx.editing.value.id, 11)
+  assert.equal(sent[0].title, "测试")
+  assert.equal(ctx.editing.value, null)
 })
 
 test('公司任务创建晚返回时，不得插入已经加载的个人任务列表或抢占编辑态', async () => {
@@ -157,4 +158,53 @@ test('保存旧草稿期间再次选择原范围，应取消先前尚未完成�
   saving.resolve()
   await switching
   assert.equal(ctx.taskScope.value, 'COMPANY')
+})
+
+function compose(ctx, text) {
+  ctx.tasks.value = [row(10, 'COMPANY')]
+  ctx.composer.value = { parentId: 10, text, busy: false, warning: '', uncertain: false }
+}
+
+test('空白、超长标题以及已删除的父任务均不发创建请求', async () => {
+  const { ctx, sent } = harness()
+  compose(ctx, '  \n ')
+  await ctx.saveChildren(true)
+  ctx.composer.value.text = '第一条\n' + '甲'.repeat(101)
+  await ctx.saveChildren(false)
+  assert.match(ctx.composer.value.warning, /第 2 项/)
+  ctx.tasks.value = []
+  ctx.composer.value.text = '保留'
+  await ctx.saveChildren(false)
+  await ctx.addTask(10, '不可转顶层')
+  assert.equal(ctx.composer.value.text, '保留')
+  assert.equal(sent.length, 0)
+})
+
+test('连续输入锁定父级，在途重复保存只提交一次，保存后可继续输入', async () => {
+  const pending = deferred()
+  const { ctx, sent } = harness({post: () => pending.promise})
+  compose(ctx, '  开发  ')
+  const saving = ctx.saveChildren(true)
+  await ctx.saveChildren(true)
+  pending.resolve(row(11, 'COMPANY', 10))
+  await saving
+  assert.deepEqual(sent.map(t=>t.title), ['开发'])
+  assert.equal(ctx.composer.value.text, '')
+  assert.equal(ctx.composer.value.busy, false)
+  assert.equal(ctx.expandedIds.value.has(10), true)
+})
+
+test('批量粘贴忽略空行，失败保留剩余内容，重试不重复创建成功项', async () => {
+  let n = 10
+  const { ctx, sent } = harness({ post: async () => {
+    if (++n === 12) throw { code: 400 }
+    return row(n, 'COMPANY', 10)
+  } })
+  compose(ctx, '开发\r\n \n测试\n发布')
+  await ctx.saveChildren(false)
+  assert.equal(ctx.composer.value.text, '测试\n发布')
+  await ctx.saveChildren(false)
+  assert.deepEqual(sent.map(t=>t.title), ['开发','测试','测试','发布'])
+  assert.equal(ctx.tasks.value[0].children.length, 3)
+  assert.equal(ctx.composer.value, null)
 })

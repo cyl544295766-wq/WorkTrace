@@ -565,12 +565,12 @@ watch([tasks, rangeDays], () => {
 })
 
 /* ── 未完成重点任务：按优先级、ID 展示全部 ── */
-const collapsedFocus = ref(new Set<number>())
-const focusTasks = computed(() => buildFocusTasks(tasks.value, collapsedFocus.value))
+const expandedFocus = ref(new Set<number>())
+const focusTasks = computed(() => buildFocusTasks(tasks.value, expandedFocus.value))
 function toggleBranch(id: number) {
-  const collapsed = collapsedFocus.value
-  if (collapsed.has(id)) collapsed.delete(id)
-  else collapsed.add(id)
+  const expanded = expandedFocus.value
+  if (expanded.has(id)) expanded.delete(id)
+  else expanded.add(id)
 }
 const completingKeyIds = ref(new Set<number>())
 
@@ -947,8 +947,8 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
                 v-if="row.hasChildren"
                 class="branch-toggle"
                 type="button"
-                :aria-expanded="!collapsedFocus.has(row.id)"
-                :aria-label="(collapsedFocus.has(row.id) ? '展开' : '收起') + row.title + '的子任务'"
+                :aria-expanded="expandedFocus.has(row.id)"
+                :aria-label="(expandedFocus.has(row.id) ? '收起' : '展开') + row.title + '的子任务'"
                 @click="toggleBranch(row.id)"
               >›</button>
               <span v-if="row.status === 2" class="check checked" aria-label="已完成">
@@ -967,6 +967,9 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
                 <RouterLink class="title" :title="row.title" to="/tasks">
                   <span v-if="row.depth > 0 && row.isKey === 1" class="key-star" aria-label="重点">★</span>
                   {{ row.title }}
+                  <span v-if="row.hasChildren" class="focus-progress"
+                    :aria-label="`已完成 ${row.doneCount} 项，共 ${row.childCount} 项子任务`"
+                  >{{ row.doneCount }}/{{ row.childCount }}</span>
                 </RouterLink>
                 <time v-if="row.status === 2 && row.finishTime" :datetime="row.finishTime">
                   完成于 {{ row.finishTime.slice(0, 16).replace('T', ' ') }}
@@ -2086,6 +2089,7 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
 .branch-toggle:hover { background: #dfedff; }
 .branch-toggle[aria-expanded="true"] { transform: rotate(90deg); }
 .focus-name { grid-area: title; min-width: 0; }
+.focus-progress { display: inline-block; margin-left: 5px; padding: 0 7px; border-radius: 10px; font: 600 12px/20px system-ui; color: #315986; background: #e4effb; vertical-align: middle; }
 .focus-name time { color: var(--wt-muted); font-size: 12px; }
 .key-star { color: #af6900; }
 .check.checked { background: #198567; cursor: default; }

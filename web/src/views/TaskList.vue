@@ -19,6 +19,7 @@ import {
   Switch,
   VideoPlay,
 } from '@element-plus/icons-vue'
+import SubtaskComposer from '@/components/SubtaskComposer.vue'
 import { useRouter } from 'vue-router'
 import {
   fetchAllTaskRows,
@@ -517,6 +518,11 @@ async function switchScope(next: TaskScope): Promise<void> {
 
 /** el-segmented 更新回调：只接受合法范围值（防御外部写入），再走 switchScope */
 function onScopeChange(v: unknown): void {
+  if (composer.value?.busy || composer.value?.text.trim()) {
+    ElMessage.warning('请先完成或取消子任务录入')
+    return
+  }
+  composer.value = null
   if (v === 'COMPANY' || v === 'PERSONAL') void switchScope(v)
 }
 /** 行深度表（id → 层级：根=0，子=1，孙=2…）：rowClassName 区分「子级 / 子孙级」样式用 */
@@ -1285,57 +1291,134 @@ async function commitField(row: Task, field: TaskField, value: unknown): Promise
   if (field === 'status') syncParents(tasks.value)
 }
 
-/* ── 新增：addTask(顶级) / addTask(选中行 id) 加为子任务（先 POST 落库拿真 id） ── */
-async function addTask(parentId: number | null): Promise<void> {
-  const requestScope = taskScope.value
-  const requestVersion = scopeVersion
-  editing.value = null
-  // 指定的父级可能已被删除 → 降级为顶层，不丢操作
-  if (parentId != null && !findTask(parentId)) parentId = null
+/* 子任务输入行独立于任务树，保存前不创建占位记录。 */
+const composer = ref<{ parentId: number; parent: string; text: string; busy: boolean; warning: string; uncertain: boolean } | null>(null)
 
-  const created = await httpPost<ApiTask>('/tasks', {
-    title: '新任务', // @NotBlank 校验；立即进入标题编辑，用户可改
-    category: 'FEATURE',
-    status: 0,
-    priority: 1, // 默认低优先级
-    progress: 0, // 进度由用户后续手动拖动维护
-    actualHours: 0,
-    parentId,
-    isKey: 0,
-    // 顶层任务用当前范围；子任务不传，由服务端强制继承父任务范围（禁止跨范围挂接）
-    ...(parentId == null ? { taskScope: requestScope } : {}),
-  }).catch(() => null)
-  if (!created) return // 失败已由 request.ts 弹错
-  if (requestVersion !== scopeVersion) {
-    // 任务仍成功落在请求时的范围；用户已切换，不把旧结果插入当前视图。
-    // 若已返回原范围，以服务端列表去重补齐，不恢复旧请求的选中和编辑态。
-    if (requestScope === taskScope.value) await loadTasks()
+// 父行移出筛选、分页或收起后，保留输入框及尚未提交的内容。
+const composerInline = computed(() => {
+  const state = composer.value
+  if (!state) return false
+  let row = findTask(state.parentId)
+  while (row && !byFinishTime.value && row.parentId != null) {
+    if (!expandedIds.value.has(row.parentId)) return false
+    row = findTask(row.parentId)
+  }
+  return !!row && pagedTasks.value.some(t => t.id === row!.id)
+})
+
+async function openComposer(id: number | null) {
+  if (id == null || composer.value?.busy) return
+  const previous = composer.value
+  if (previous && previous.parentId !== id && previous.text.trim()) {
+    ElMessage.warning('请先保存或取消正在输入的子任务')
     return
   }
+  const parent = findTask(id)
+  if (!parent) return
+  await flushPendingEdit()
+  if (disposed || composer.value !== previous || !findTask(id)) return
+  if (previous?.parentId !== id) {
+    composer.value = { parentId: id, parent: parent.title, text: '', busy: false, warning: '', uncertain: false }
+  }
+  if (!byFinishTime.value && parent.children.length && !expandedIds.value.has(id)) toggleExpand(parent)
+  await nextTick()
+  document.querySelector<HTMLTextAreaElement>('.child-editor textarea')?.focus()
+}
 
+async function saveChildren(keepOpen: boolean) {
+  const state = composer.value
+  if (!state || state.busy) return
+  const titles = state.text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  if (!titles.length) return
+  const invalid = titles.findIndex(title => title.length > 100)
+  if (invalid >= 0) {
+    state.warning = '第 ' + (invalid + 1) + ' 项标题超过 100 字，请缩短后保存'
+    return
+  }
+  const version = scopeVersion
+  state.busy = true
+  try {
+    if (state.uncertain) {
+      const retry = await ElMessageBox.confirm('上次请求的结果未知。请先核对任务列表，确认没有重复后再提交。', '确认重新提交',
+        { confirmButtonText: '已核对，继续', cancelButtonText: '返回' }).then(() => true, () => false)
+      if (!retry) return
+      state.uncertain = false
+    }
+    state.warning = ''
+    for (const [i, title] of titles.entries()) {
+      if (disposed || version !== scopeVersion || composer.value !== state) return
+      if (!findTask(state.parentId)) {
+        state.warning = '父任务已不在当前列表，已停止添加，请复制保留未保存的标题。'
+        return
+      }
+      try {
+        if (!await addTask(state.parentId, title)) return
+      } catch (error) {
+        const code = apiErrorCode(error)
+        state.uncertain = code <= 0 || code >= 500 || code === 408
+        state.warning = '已保存 ' + i + ' 项。' + (state.uncertain ? '本次请求结果未知，请核对后再试。' : '剩余标题已保留，请检查后重试。')
+        if (state.uncertain && !disposed && version === scopeVersion) await loadTasks()
+        return
+      }
+      state.text = titles.slice(i + 1).join('\n')
+    }
+    if (disposed || version !== scopeVersion || composer.value !== state) return
+    if (!keepOpen) composer.value = null
+    if (titles.length > 1 || !composerInline.value && keepOpen || byFinishTime.value) {
+      ElMessage.success('已添加 ' + titles.length + ' 条子任务')
+    }
+  } finally {
+    state.busy = false
+  }
+}
+
+async function addTask(parentId: number | null, title = ''): Promise<boolean> {
+  const requestScope = taskScope.value
+  const requestVersion = scopeVersion
+  if (parentId != null && (!title.trim() || !findTask(parentId))) return false
+  if (parentId == null) editing.value = null
+  const created = await httpPost<ApiTask>('/tasks', {
+    title: parentId == null ? '新任务' : title.trim(),
+    category: 'FEATURE', status: 0, priority: 1, progress: 0, actualHours: 0,
+    parentId, isKey: 0,
+    ...(parentId == null ? { taskScope: requestScope } : {}),
+  }).catch(error => {
+    if (parentId != null) throw error
+    return null // 顶层任务沿用请求拦截器的错误提示
+  })
+  if (!created || disposed) return false
+  confirmedSaveVersion++
+  if (requestVersion !== scopeVersion || created.taskScope !== requestScope) {
+    if (requestScope === taskScope.value) await loadTasks()
+    if (created.taskScope !== requestScope) ElMessage.warning('父任务范围已变更，请在对应范围核对新增结果')
+    return false
+  }
   const draft = fromApi(created)
-  const parent = parentId != null ? findTask(parentId) : undefined
-  let target: Task
-  if (parent) {
-    parent.children.unshift(draft)
-    rowDepth.set(draft.id, (rowDepth.get(parent.id) ?? 0) + 1) // 新行深度 = 父 +1
+  if (parentId != null) {
+    const parent = findTask(parentId)
+    if (!parent || draft.parentId !== parentId) {
+      await loadTasks()
+      return true
+    }
+    if (!parent.children.some(child => child.id === draft.id)) parent.children.unshift(draft)
+    rowDepth.set(draft.id, (rowDepth.get(parent.id) ?? 0) + 1)
+    syncParents(tasks.value, new Set([parent.id]))
     expandedIds.value.add(parent.id)
-    tableRef.value?.toggleRowExpansion(parent, true) // 确保新子任务立即可见
-    target = parent // 保持选中大任务，便于连续加多个子任务
+    collapsingIds.value.delete(parent.id)
+    // 第一条子任务插入后，等待表格创建树节点再展开。
+    await nextTick()
+    if (!disposed && requestVersion === scopeVersion && !byFinishTime.value) {
+      tableRef.value?.toggleRowExpansion(parent, true)
+    }
   } else {
     tasks.value.unshift(draft)
     rowDepth.set(draft.id, 0)
-    target = draft
+    selectedId.value = draft.id
+    tableRef.value?.setCurrentRow(draft)
+    editing.value = { id: draft.id, field: 'title' }
+    titleDraft.value = ''
   }
-  // B2：父状态回退（已完成父新增未完成子任务）由服务端与新增同事务持久化——
-  // 本地仅镜像显示（回退只会清完成时间，不新造时间，镜像安全），绝不 PUT 父状态
-  if (requestVersion !== scopeVersion) return
-  syncParents(tasks.value)
-
-  selectedId.value = target.id
-  tableRef.value?.setCurrentRow(target) // target 一定是顶层行，EP 可选中
-  editing.value = { id: draft.id, field: 'title' } // 立即编辑新任务标题
-  titleDraft.value = ''
+  return true
 }
 
 /* ── 删除结果处理（B1）：逐目标任务记录明确结果——只有【确认成功】的任务才会从本地树移除。
@@ -1851,7 +1934,7 @@ async function batchDelete(): Promise<void> {
       <div class="page-header__text">
         <h1>任务管理</h1>
         <p>
-          点击单元格直接修改 · 选中任务后点「新增子任务」加为它的子任务
+          点击标题旁的 ＋ 添加子任务 · 支持连续输入和多行粘贴
           <template v-if="selectedId != null">（当前选中：{{ findTask(selectedId)?.title || '未命名' }}）</template>
         </p>
         <!-- 范围切换：默认公司任务；切换后树/统计/筛选/分页/批量/空态全部只作用于当前范围 -->
@@ -1879,7 +1962,7 @@ async function batchDelete(): Promise<void> {
               class="btn-ghost"
               :icon="Plus"
               :disabled="selectedId == null"
-              @click="addTask(selectedId)"
+              @click="openComposer(selectedId)"
             >
               新增子任务
             </el-button>
@@ -1996,6 +2079,11 @@ async function batchDelete(): Promise<void> {
         </span>
       </div>
 
+      <div v-if="composer && !composerInline" class="detached-composer">
+        添加到「{{ composer.parent }}」
+        <SubtaskComposer v-model="composer.text" :busy="composer.busy" :parent="composer.parent"
+                :warning="composer.warning" @cancel="composer = null" @save="saveChildren" />
+      </div>
       <!-- 首次加载：骨架屏占位（与表头/行高接近，避免内容突然跳动） -->
       <el-skeleton v-if="showSkeleton" class="table-skeleton" animated :rows="8" />
 
@@ -2024,7 +2112,7 @@ async function batchDelete(): Promise<void> {
         </el-table-column>
 
         <!-- 标题：内联文本编辑（父任务：状态色条+加粗+进度徽标；子任务：肘线引导+降级字重） -->
-        <el-table-column label="任务标题" min-width="220" show-overflow-tooltip>
+        <el-table-column label="任务标题" min-width="300" show-overflow-tooltip>
           <template #default="{ row }">
             <el-input
               v-if="isEditing(row as Task, 'title')"
@@ -2070,6 +2158,11 @@ async function batchDelete(): Promise<void> {
                 >
                   {{ doneCount(row as Task) }}/{{ (row as Task).children.length }} 子任务
                 </el-tag>
+                <button type="button" class="quick-add" title="添加子任务"
+                  :aria-label="'为' + row.title + '添加子任务'" :disabled="composer?.busy"
+                  @click.stop="openComposer(row.id)">
+                  <el-icon :size="16"><Plus /></el-icon>
+                </button>
                 <!-- 保存失败待重试标记：点击立即重发该行仍未保存的字段（不吞失败、不丢草稿） -->
                 <el-tag
                   v-if="failedSaves.has((row as Task).id)"
@@ -2085,6 +2178,8 @@ async function batchDelete(): Promise<void> {
                 </el-tag>
               </div>
             </div>
+            <SubtaskComposer v-if="composer && composerInline && composer.parentId === row.id" v-model="composer.text" :busy="composer.busy" :parent="composer.parent"
+                :warning="composer.warning" @cancel="composer = null" @save="saveChildren" />
           </template>
         </el-table-column>
 
@@ -3216,6 +3311,22 @@ async function batchDelete(): Promise<void> {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+
+.quick-add {
+  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 28px;
+  height: 28px; margin-left: 5px; padding: 0; color: #2169bd; background: #e6f1ff;
+  border: 0; border-radius: 8px; cursor: pointer; transition: opacity .15s;
+}
+.quick-add:hover, .quick-add:focus-visible { background: #226ac2; color: white; }
+@media (hover: hover) and (pointer: fine) {
+  .quick-add { opacity: 0; }
+  :deep(.el-table__row:hover) .quick-add, .quick-add:focus-visible { opacity: 1; }
+}
+@media (pointer: coarse) {
+  .quick-add { flex-basis: 36px; height: 36px; }
+}
+.detached-composer { max-width: 480px; margin: 8px 0; font-size: 14px; overflow-wrap: anywhere; }
+.tree-indent { max-width: 24%; }
 
 /* 进度列：叶子手动滑块（青绿）/ 父任务派生进度条 */
 .progress-slider {
