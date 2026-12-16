@@ -80,6 +80,17 @@ async function logout(): Promise<void> {
   -webkit-backdrop-filter: blur(14px) saturate(1.2);
 }
 
+.navbar--lake {
+  background: linear-gradient(105deg, #f7fbffed, #edf4ffdf, #f6fcffed);
+  border-bottom-color: #fffe;
+  box-shadow: 0 4px 16px -10px rgb(16 59 109 / 20%);
+}
+
+.navbar--lake .navbar__brand,
+.navbar--lake .navbar__item:not(.router-link-exact-active) {
+  color: #142c50;
+}
+
 .navbar__left {
   display: flex;
   align-items: center;

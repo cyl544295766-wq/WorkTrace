@@ -202,9 +202,9 @@ const kpis = computed(() => [
     value: doing.value,
     hint: '正在推进',
     icon: VideoPlay,
-    color: C.teal,
-    soft: C.blueSoft,
-    glow: 'rgba(32, 197, 193, 0.22)',
+    color: '#7869e9',
+    soft: '#c6c5ff',
+    glow: 'rgba(116, 102, 223, 0.22)',
     bars: [20, 14, 26, 18, 32, 22, 36, 26],
   },
   {
@@ -426,10 +426,10 @@ const statusStats = computed(() => {
     {
       name: '进行中',
       value: doing.value,
-      color: C.teal,
-      light: '#8FF3EE',
-      deep: '#128F8C',
-      glow: 'rgba(32, 197, 193, 0.16)',
+      color: C.blue,
+      light: C.blueSoft,
+      deep: '#2156c3',
+      glow: 'rgba(57, 120, 246, 0.16)',
     },
     {
       name: '待处理',
@@ -766,8 +766,8 @@ const reportTiles = [
   },
 ]
 
-/* ── 微交互：卡片 3D 倾斜 + 页面光斑视差（rAF + reduced-motion） ── */
-const pageEl = ref<HTMLDivElement>()
+/* 卡片悬停倾斜 */
+
 const tiltCleanup = new WeakMap<HTMLElement, () => void>()
 
 const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
@@ -821,87 +821,14 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
   },
 }
 
-let pageRaf = 0
-let nextPx = 0
-let nextPy = 0
-function onPageMove(e: PointerEvent): void {
-  if (e.pointerType === 'touch' || prefersReducedMotion()) return
-  const el = pageEl.value
-  if (!el) return
-  const rect = el.getBoundingClientRect()
-  if (!rect.width || !rect.height) return
-  nextPx = (e.clientX - rect.left) / rect.width - 0.5
-  nextPy = (e.clientY - rect.top) / rect.height - 0.5
-  if (!pageRaf) {
-    pageRaf = requestAnimationFrame(() => {
-      pageRaf = 0
-      el.style.setProperty('--px', nextPx.toFixed(3))
-      el.style.setProperty('--py', nextPy.toFixed(3))
-    })
-  }
-}
-onMounted(() => {
-  if (window.matchMedia('(pointer: fine)').matches && !prefersReducedMotion()) {
-    pageEl.value?.addEventListener('pointermove', onPageMove, { passive: true })
-  }
-})
-onBeforeUnmount(() => {
-  pageEl.value?.removeEventListener('pointermove', onPageMove)
-  if (pageRaf) cancelAnimationFrame(pageRaf)
-})
 </script>
 
 <template>
-  <div ref="pageEl" class="home-page" v-loading="loading">
-    <!-- 环境光：缓慢漂浮的蓝色/青色光斑 + 极淡点阵 -->
-    <div class="home-bg" aria-hidden="true">
-      <span class="ambient ambient--blue" />
-      <span class="ambient ambient--teal" />
-      <span class="ambient ambient--amber" />
-      <span class="home-bg__grid" />
-    </div>
+  <div class="home-page" v-loading="loading">
+    <div class="home-bg" aria-hidden="true" />
 
     <!-- 欢迎横幅 -->
     <section class="banner reveal" :style="{ '--i': 0 }">
-      <svg
-        class="banner__waves"
-        viewBox="0 0 1440 190"
-        preserveAspectRatio="none"
-        aria-hidden="true"
-      >
-        <defs>
-          <linearGradient id="bannerWaveA" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stop-color="#DCE9FF" />
-            <stop offset="1" stop-color="#EAF5FF" />
-          </linearGradient>
-          <linearGradient id="bannerWaveB" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stop-color="#EDF4FF" />
-            <stop offset="1" stop-color="#E7FBF8" />
-          </linearGradient>
-          <linearGradient id="bannerWaveC" x1="0" y1="0" x2="1" y2="0">
-            <stop offset="0" stop-color="#F7FBFF" stop-opacity="0.9" />
-            <stop offset="1" stop-color="#EAF7FF" stop-opacity="0.4" />
-          </linearGradient>
-        </defs>
-        <path
-          d="M0 148 C 180 118, 320 112, 480 132 C 660 154, 800 150, 980 118 C 1140 90, 1280 92, 1440 116 L1440 190 L0 190 Z"
-          fill="url(#bannerWaveA)"
-        />
-        <path
-          d="M0 166 C 160 146, 300 142, 460 158 C 650 176, 820 172, 1000 146 C 1170 122, 1300 124, 1440 142 L1440 190 L0 190 Z"
-          fill="url(#bannerWaveB)"
-        />
-        <path
-          d="M0 180 C 220 164, 380 162, 560 174 C 760 188, 920 186, 1100 168 C 1240 154, 1350 156, 1440 166 L1440 190 L0 190 Z"
-          fill="url(#bannerWaveC)"
-        />
-      </svg>
-      <span class="banner__orb banner__orb--1" aria-hidden="true" />
-      <span class="banner__orb banner__orb--2" aria-hidden="true" />
-      <span class="banner__orb banner__orb--3" aria-hidden="true" />
-      <span class="banner__ring banner__ring--lg" aria-hidden="true" />
-      <span class="banner__ring banner__ring--sm" aria-hidden="true" />
-
       <div class="banner__left">
         <p class="banner__eyebrow">
           <span class="banner__eyebrow-dot" />
@@ -1228,8 +1155,14 @@ onBeforeUnmount(() => {
    ═══════════════════════════════════════════════════════════════ */
 
 .home-page {
-  /* 颜色 / 圆角 / 阴影等跨页面规范统一放在 src/styles/tokens.css（:root），
-     本页只保留页面私有属性，避免与任务管理页各写一份造成漂移 */
+  --wt-text: #142c50;
+  --wt-muted: #506886;
+  --wt-primary: #195dd5;
+  --wt-card-border: rgb(255 255 255 / 88%);
+  --wt-shadow-card: inset 0 1px 0 #fff9, 0 7px 22px -12px rgb(20 64 110 / 24%);
+  --wt-shadow-hover: 0 10px 25px -10px rgb(20 64 110 / 26%);
+  --lake-glass: linear-gradient(115deg, rgb(255 255 255 / 92%), rgb(245 251 255 / 84%));
+
   position: relative;
   isolation: isolate;
   display: grid;
@@ -1245,12 +1178,8 @@ onBeforeUnmount(() => {
   font-family:
     -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
     'Microsoft YaHei', sans-serif;
-  background:
-    radial-gradient(1100px 620px at 7% -8%, rgba(120, 168, 255, 0.2), transparent 62%),
-    radial-gradient(900px 560px at 96% 2%, rgba(32, 197, 193, 0.13), transparent 62%),
-    radial-gradient(820px 460px at 46% 44%, rgba(120, 168, 255, 0.06), transparent 70%),
-    radial-gradient(720px 520px at 48% 108%, rgba(124, 108, 240, 0.05), transparent 64%),
-    var(--wt-bg);
+  background: #d9ebf6;
+
 }
 
 .home-page > section {
@@ -1259,60 +1188,15 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-/* ── 环境光与点阵 ── */
+/* 固定湖景，仅在首页显示。窄屏保留山脊，宽屏保持日出位于欢迎区。 */
 .home-bg {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  z-index: 0;
-  overflow: hidden;
   pointer-events: none;
-}
-
-.ambient {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(70px);
-  opacity: 0.42;
-  transform: translate3d(calc(var(--px, 0) * 22px), calc(var(--py, 0) * 18px), 0);
-  transition: transform 0.45s ease-out;
-  will-change: transform, translate;
-}
-
-.ambient--blue {
-  width: 380px;
-  height: 380px;
-  top: -110px;
-  left: -70px;
-  background: radial-gradient(circle, rgba(120, 168, 255, 0.34), transparent 68%);
-  animation: blobFloat 18s ease-in-out infinite alternate;
-}
-
-.ambient--teal {
-  width: 330px;
-  height: 330px;
-  top: 240px;
-  right: -90px;
-  background: radial-gradient(circle, rgba(32, 197, 193, 0.3), transparent 68%);
-  animation: blobFloat 22s ease-in-out infinite alternate-reverse;
-}
-
-.ambient--amber {
-  width: 280px;
-  height: 280px;
-  bottom: 3%;
-  left: 42%;
-  background: radial-gradient(circle, rgba(255, 166, 61, 0.13), transparent 70%);
-  animation: blobFloat 26s ease-in-out infinite alternate;
-}
-
-.home-bg__grid {
-  position: absolute;
-  inset: 0;
-  opacity: 0.4;
-  background-image: radial-gradient(circle, rgba(57, 120, 246, 0.05) 1px, transparent 1px);
-  background-size: 26px 26px;
-  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.65), transparent 72%);
-  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.65), transparent 72%);
+  background:
+    linear-gradient(to bottom, #f4faff40, #eff8ff14 170px, #e5f5ff65 310px, #dceefaad 70%, #d9ebf6),
+    url('@/assets/home/morning-lake.jpg') center top / max(1120px, 100vw) clamp(748px, 66.667vw, 1120px) no-repeat,
+    #d9ebf6;
 }
 
 /* ── 入场动画：使用独立 translate 属性，避免覆盖卡片 hover 的 transform ── */
@@ -1340,9 +1224,8 @@ onBeforeUnmount(() => {
   position: relative;
   border: 1px solid var(--wt-card-border);
   border-radius: var(--wt-radius);
-  background:
-    radial-gradient(520px 260px at 100% 0%, rgba(120, 168, 255, 0.07), transparent 70%),
-    linear-gradient(145deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0.68) 100%);
+  background: var(--lake-glass);
+
   box-shadow: var(--wt-shadow-card);
   backdrop-filter: blur(18px) saturate(1.08);
   -webkit-backdrop-filter: blur(18px) saturate(1.08);
@@ -1438,73 +1321,12 @@ onBeforeUnmount(() => {
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.9);
   border-radius: var(--wt-radius);
-  background:
-    radial-gradient(620px 280px at 82% 18%, rgba(32, 197, 193, 0.1), transparent 62%),
-    radial-gradient(720px 320px at 12% 0%, rgba(120, 168, 255, 0.18), transparent 64%),
-    linear-gradient(115deg, #f8fbff 0%, #eaf2ff 48%, #e9f8f7 100%);
+  background: linear-gradient(100deg, #f8fcfff5, #f1f8ffcb 19%, #ffffff0d 45%, #fff1 60%, #ebf6ff70);
+
   box-shadow:
     0 1px 0 rgba(255, 255, 255, 0.9) inset,
     0 20px 42px -30px rgba(36, 50, 74, 0.24),
     0 10px 24px -20px rgba(57, 120, 246, 0.18);
-}
-
-.banner__waves {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  opacity: 0.95;
-}
-
-.banner__orb {
-  position: absolute;
-  border-radius: 50%;
-  pointer-events: none;
-}
-
-.banner__orb--1 {
-  width: 78px;
-  height: 78px;
-  top: 18px;
-  right: 27%;
-  background: radial-gradient(
-    circle at 30% 24%,
-    rgba(255, 255, 255, 0.95),
-    rgba(255, 255, 255, 0.16) 42%,
-    rgba(120, 168, 255, 0.12) 72%
-  );
-  box-shadow:
-    inset -6px -8px 16px rgba(57, 120, 246, 0.12),
-    0 14px 28px -16px rgba(57, 120, 246, 0.35);
-  animation: floatOrb 9s ease-in-out infinite;
-}
-
-.banner__orb--2 {
-  width: 28px;
-  height: 28px;
-  bottom: 26px;
-  left: 42%;
-  background: radial-gradient(
-    circle at 32% 28%,
-    #fff,
-    rgba(255, 255, 255, 0.35) 45%,
-    rgba(32, 197, 193, 0.18)
-  );
-  box-shadow:
-    inset -3px -4px 8px rgba(32, 197, 193, 0.18),
-    0 8px 16px -8px rgba(32, 197, 193, 0.35);
-  animation: floatOrb 7s ease-in-out infinite reverse;
-}
-
-.banner__orb--3 {
-  width: 14px;
-  height: 14px;
-  top: 32px;
-  left: 55%;
-  background: radial-gradient(circle at 30% 30%, #fff, rgba(120, 168, 255, 0.35));
-  box-shadow: 0 6px 12px -6px rgba(57, 120, 246, 0.4);
-  animation: floatOrb 6s ease-in-out infinite;
 }
 
 .banner__left {
@@ -1513,37 +1335,12 @@ onBeforeUnmount(() => {
   max-width: 620px;
 }
 
-.banner__ring {
-  position: absolute;
-  border: 1px solid rgba(120, 168, 255, 0.24);
-  border-radius: 50%;
-  box-shadow:
-    inset 0 0 30px rgba(255, 255, 255, 0.6),
-    0 0 40px rgba(120, 168, 255, 0.12);
-  pointer-events: none;
-}
-
-.banner__ring--lg {
-  top: -78px;
-  right: 23.5%;
-  width: 220px;
-  height: 220px;
-}
-
-.banner__ring--sm {
-  right: 17%;
-  bottom: -34px;
-  width: 96px;
-  height: 96px;
-  border-color: rgba(32, 197, 193, 0.24);
-  box-shadow: inset 0 0 24px rgba(255, 255, 255, 0.55);
-}
 .banner__eyebrow {
   display: flex;
   align-items: center;
   gap: 7px;
   margin: 0 0 8px;
-  color: #3978f6;
+  color: #1857bc;
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.16em;
@@ -1570,11 +1367,7 @@ onBeforeUnmount(() => {
 }
 
 .banner__title-text {
-  color: #24324a;
-  background: linear-gradient(92deg, #24324a 0%, #2e5c9e 58%, #3978f6 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
+  color: var(--wt-text);
 }
 
 .banner__spark {
@@ -1588,7 +1381,7 @@ onBeforeUnmount(() => {
 
 .banner__sub {
   margin: 0;
-  color: #64748b;
+  color: #364f70;
   font-size: 14px;
   line-height: 1.6;
 }
@@ -1609,7 +1402,7 @@ onBeforeUnmount(() => {
   padding: 10px 15px 10px 11px;
   border: 1px solid rgba(255, 255, 255, 0.85);
   border-radius: 16px;
-  background: rgba(255, 255, 255, 0.52);
+  background: rgba(255, 255, 255, 0.82);
   box-shadow:
     inset 0 1px 0 #fff,
     0 12px 26px -18px rgba(36, 50, 74, 0.28);
@@ -1655,7 +1448,7 @@ onBeforeUnmount(() => {
   padding: 0 20px;
   border: 1px solid rgba(255, 255, 255, 0.22);
   border-radius: 13px;
-  background: linear-gradient(135deg, #20c5c1 0%, #3978f6 100%);
+  background: linear-gradient(180deg, #397ffc, #1559db);
   color: #fff;
   font-weight: 650;
   letter-spacing: 0.01em;
@@ -1673,7 +1466,7 @@ onBeforeUnmount(() => {
 .btn-grad.el-button:hover,
 .btn-grad.el-button:focus {
   color: #fff;
-  background: linear-gradient(135deg, #2ad5d1 0%, #4a86fa 100%);
+  background: linear-gradient(180deg, #3676ee, #104fc7);
   transform: translateY(-1px);
   box-shadow:
     0 14px 28px -12px rgba(57, 120, 246, 0.65),
@@ -1693,8 +1486,8 @@ onBeforeUnmount(() => {
   padding: 0 20px;
   border: 1px solid rgba(255, 255, 255, 0.9);
   border-radius: 13px;
-  background: rgba(255, 255, 255, 0.58);
-  color: #3978f6;
+  background: #ffffffeb;
+  color: #163b76;
   font-weight: 650;
   box-shadow:
     0 10px 22px -14px rgba(36, 50, 74, 0.28),
@@ -1739,11 +1532,15 @@ onBeforeUnmount(() => {
 }
 
 .scope-bar :deep(.el-segmented) {
-  --el-segmented-bg-color: rgba(255, 255, 255, 0.72);
+  --el-segmented-bg-color: #f5fbfff2;
+  --el-segmented-item-selected-bg-color: #2165e4;
+  --el-segmented-color: #142c50;
+  box-shadow: 0 0 0 1px #fffc, var(--wt-shadow-card);
 }
 
 .scope-bar__hint {
-  color: var(--wt-muted);
+  color: #173656;
+  text-shadow: 0 0 4px white, 0 0 10px white;
   font-size: 12px;
   white-space: nowrap;
 }
@@ -1769,15 +1566,11 @@ onBeforeUnmount(() => {
   overflow: hidden;
   border: 1px solid var(--wt-card-border);
   border-radius: var(--wt-radius);
-  background:
-    radial-gradient(190px 130px at 100% 0%, var(--glow), transparent 72%),
-    linear-gradient(150deg, rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.66));
+  background: var(--lake-glass);
+
   box-shadow: var(--wt-shadow-card);
   backdrop-filter: blur(16px) saturate(1.08);
   -webkit-backdrop-filter: blur(16px) saturate(1.08);
-  transform: perspective(1000px) translate3d(0, var(--lift), 0) rotateX(var(--rx))
-    rotateY(var(--ry));
-  transform-style: preserve-3d;
   transition:
     transform 0.32s cubic-bezier(0.2, 0.8, 0.2, 1),
     box-shadow 0.32s ease,
@@ -1800,6 +1593,8 @@ onBeforeUnmount(() => {
 }
 
 .kpi:hover {
+  transform: perspective(1000px) translate3d(0, var(--lift), 0) rotateX(var(--rx))
+    rotateY(var(--ry));
   --lift: -5px;
   border-color: rgba(255, 255, 255, 0.95);
   box-shadow:
@@ -1820,21 +1615,9 @@ onBeforeUnmount(() => {
   place-items: center;
   width: 58px;
   height: 58px;
-  border-radius: 50%;
-  background: linear-gradient(145deg, rgba(255, 255, 255, 0.96), rgba(232, 240, 252, 0.62));
-  box-shadow:
-    inset 0 1px 0 #fff,
-    inset 0 -1px 0 rgba(120, 168, 255, 0.12),
-    0 8px 18px -14px rgba(36, 50, 74, 0.24);
-}
-
-.kpi__icon-wrap::after {
-  content: '';
-  position: absolute;
-  inset: 1px;
-  border-radius: inherit;
-  background: linear-gradient(145deg, rgba(255, 255, 255, 0.7), transparent 45%);
-  pointer-events: none;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--accent) 13%, white);
+  box-shadow: inset 0 1px 0 #fffa;
 }
 
 .kpi__orb {
@@ -1842,13 +1625,7 @@ onBeforeUnmount(() => {
   place-items: center;
   width: 44px;
   height: 44px;
-  border-radius: 50%;
-  color: #fff;
-  background: linear-gradient(145deg, var(--accent-soft) 0%, var(--accent) 62%, var(--accent) 100%);
-  box-shadow:
-    inset 0 1px 1px rgba(255, 255, 255, 0.72),
-    inset 0 -3px 6px rgba(20, 40, 80, 0.16),
-    0 6px 14px -8px var(--glow);
+  color: var(--accent);
 }
 
 .kpi:hover .kpi__orb {
@@ -1881,7 +1658,7 @@ onBeforeUnmount(() => {
 
 .kpi__hint {
   margin: 0;
-  color: #74839a;
+  color: var(--wt-muted);
   font-size: 12px;
   font-weight: 500;
 }
@@ -1939,18 +1716,6 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   padding: 20px 22px 16px;
-}
-
-.trend {
-  background:
-    radial-gradient(600px 300px at 0% 0%, rgba(57, 120, 246, 0.07), transparent 62%),
-    linear-gradient(145deg, rgba(255, 255, 255, 0.94), rgba(255, 255, 255, 0.74));
-}
-
-.donut {
-  background:
-    radial-gradient(520px 300px at 100% 0%, rgba(32, 197, 193, 0.08), transparent 62%),
-    linear-gradient(145deg, rgba(255, 255, 255, 0.94), rgba(255, 255, 255, 0.74));
 }
 
 .range-pills {
@@ -2162,17 +1927,9 @@ onBeforeUnmount(() => {
   padding: 20px 22px;
 }
 
-.focus-card {
-  background:
-    radial-gradient(560px 300px at 0% 0%, rgba(120, 168, 255, 0.06), transparent 62%),
-    linear-gradient(145deg, rgba(255, 255, 255, 0.94), rgba(255, 255, 255, 0.74));
-}
-
 .reports {
   grid-column: 1 / -1;
-  background:
-    radial-gradient(520px 300px at 100% 0%, rgba(124, 108, 240, 0.07), transparent 62%),
-    linear-gradient(145deg, rgba(255, 255, 255, 0.94), rgba(255, 255, 255, 0.74));
+
 }
 
 .focus-card__body {
@@ -2187,7 +1944,7 @@ onBeforeUnmount(() => {
 
 .insight-card {
   min-width: 0;
-  background: linear-gradient(145deg, #f4fcfc, #fff 70%);
+  background: linear-gradient(120deg, #f8fdffed, #edfff9da);
 }
 
 .focus-counts,
@@ -2217,9 +1974,12 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: 22px minmax(0, 1fr) 76px 112px;
   gap: 12px;
-  padding: 0 0 10px;
-  border-bottom: 1px solid #e5ebf3;
-  color: #74839a;
+  padding: 5px 0;
+  border-radius: 7px;
+  border-bottom: 1px solid transparent;
+  background: #cfdef572;
+  color: #395470;
+
   font-size: 12px;
 }
 
@@ -2251,7 +2011,7 @@ onBeforeUnmount(() => {
   min-height: 70px;
   box-sizing: border-box;
   padding: 12px 0;
-  border-bottom: 1px solid #e8edf5;
+  border-bottom: 1px solid #cbddeb;
   transition:
     background 0.25s ease,
     border-color 0.25s ease,
@@ -2350,7 +2110,7 @@ onBeforeUnmount(() => {
 
 .tag--doing {
   border-color: rgba(57, 120, 246, 0.12);
-  color: #3978f6;
+  color: #164fb9;
   background: rgba(57, 120, 246, 0.08);
 }
 
@@ -2362,7 +2122,7 @@ onBeforeUnmount(() => {
 
 .tag--pending {
   border-color: rgba(255, 166, 61, 0.14);
-  color: #d9821f;
+  color: #894606;
   background: rgba(255, 166, 61, 0.09);
 }
 
@@ -2731,8 +2491,6 @@ onBeforeUnmount(() => {
     0 14px 28px -24px rgba(36, 50, 74, 0.28),
     inset 0 1px 0 #fff;
   cursor: pointer;
-  transform: perspective(900px) translate3d(0, var(--lift), 0) rotateX(var(--rx))
-    rotateY(var(--ry));
   transition:
     transform 0.32s cubic-bezier(0.2, 0.8, 0.2, 1),
     box-shadow 0.32s ease,
@@ -2754,6 +2512,8 @@ onBeforeUnmount(() => {
 }
 
 .tile:hover {
+  transform: perspective(900px) translate3d(0, var(--lift), 0) rotateX(var(--rx))
+    rotateY(var(--ry));
   --lift: -5px;
   border-color: rgba(255, 255, 255, 0.95);
   box-shadow:
@@ -2838,7 +2598,7 @@ onBeforeUnmount(() => {
 
 .tile__sub {
   margin: 0;
-  color: #6b7a91;
+  color: var(--wt-muted);
   font-size: 12px;
   line-height: 1.55;
   text-align: left;
@@ -2852,7 +2612,7 @@ onBeforeUnmount(() => {
   flex: none;
   margin-left: auto;
   padding: 4px 0;
-  color: var(--accent);
+  color: color-mix(in srgb, var(--accent) 65%, #142c50);
   font-size: 12px;
   font-weight: 700;
   white-space: nowrap;
@@ -2885,24 +2645,6 @@ onBeforeUnmount(() => {
 }
 
 /* ── 动画 ── */
-@keyframes blobFloat {
-  from {
-    translate: 0 0;
-  }
-  to {
-    translate: 24px -18px;
-  }
-}
-
-@keyframes floatOrb {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0);
-  }
-  50% {
-    transform: translate3d(0, -8px, 0);
-  }
-}
 
 @keyframes iconFloat {
   0%,
@@ -2952,10 +2694,7 @@ onBeforeUnmount(() => {
 @media (max-width: 900px) {
   .banner {
     padding: 18px 24px;
-  }
-
-  .banner__ring {
-    display: none;
+    background: linear-gradient(105deg, #f8fcfff0, #edf7ff60);
   }
 
   .banner__right {
@@ -3160,8 +2899,6 @@ onBeforeUnmount(() => {
     translate: none;
   }
 
-  .ambient,
-  .banner__orb,
   .kpi__orb,
   .empty-focus__card,
   .empty-focus__orb,

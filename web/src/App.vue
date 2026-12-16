@@ -7,7 +7,7 @@ const route = useRoute()
 
 <template>
   <!-- 应用外壳：登录页独立无导航，其余页面挂顶部导航串联 -->
-  <NavBar v-if="route.name !== 'login'" />
+  <NavBar v-if="route.name !== 'login'" :class="{ 'navbar--lake': route.name === 'home' }" />
   <RouterView />
 </template>
 
