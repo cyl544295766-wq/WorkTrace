@@ -1,6 +1,7 @@
 package com.worktrace.auth.web;
 
 import com.worktrace.auth.dto.LoginUser;
+import com.worktrace.auth.mapper.SysUserMapper;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
@@ -17,12 +18,24 @@ import java.nio.charset.StandardCharsets;
 @Component
 public class LoginInterceptor implements HandlerInterceptor {
 
+    private final SysUserMapper users;
+
+    public LoginInterceptor(SysUserMapper users) {
+        this.users = users;
+    }
+
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler)
             throws Exception {
         HttpSession session = request.getSession(false);
-        if (session != null && session.getAttribute(LoginUser.SESSION_KEY) != null) {
-            return true;
+        if (session != null && session.getAttribute(LoginUser.SESSION_KEY) instanceof LoginUser login) {
+            // 管理端禁用与清理会话可能分步完成，旧 Cookie 不能越过账号状态检查。
+            var user = users.selectById(login.getId());
+            if (user != null && Integer.valueOf(1).equals(user.getStatus())
+                    && user.getUsername().equals(login.getUsername())) {
+                return true;
+            }
+            session.invalidate();
         }
         response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);

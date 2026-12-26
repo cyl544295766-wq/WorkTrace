@@ -25,5 +25,11 @@ public class SysUser {
 
     private String nickname;
 
+    /** 账号状态：1=正常 0=禁用（15_sys_user_status.sql 迁移新增） */
+    private Integer status;
+
+    /** 最近登录时间 */
+    private LocalDateTime lastLogin;
+
     private LocalDateTime createTime;
 }

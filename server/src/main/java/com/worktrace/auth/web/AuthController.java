@@ -13,6 +13,7 @@ import jakarta.validation.Valid;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.session.FindByIndexNameSessionRepository;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -51,6 +52,10 @@ public class AuthController {
         if (user == null || !matches(req.password(), user.getPassword())) {
             return Result.fail(Result.UNAUTHORIZED, "用户名或密码错误"); // 失败不写登录态、不动会话
         }
+        // 账号状态检查：被管理员禁用的账号拒绝登录
+        if (user.getStatus() != null && user.getStatus() == 0) {
+            return Result.fail(Result.FORBIDDEN, "账号已被禁用，如有疑问请联系管理员");
+        }
         // 历史明文密码：登录成功后就地升级为 BCrypt（消除明文存储；比对兼容分支保留）
         if (!isBcrypt(user.getPassword())) {
             SysUser upd = new SysUser();
@@ -58,6 +63,11 @@ public class AuthController {
             upd.setPassword(passwordEncoder.encode(req.password()));
             sysUserMapper.updateById(upd);
         }
+        // 更新最近登录时间
+        SysUser loginUpd = new SysUser();
+        loginUpd.setId(user.getId());
+        loginUpd.setLastLogin(LocalDateTime.now());
+        sysUserMapper.updateById(loginUpd);
 
         LoginUser loginUser = new LoginUser(user.getId(), user.getUsername(), user.getNickname());
         writeLoginUser(request, loginUser);
@@ -118,7 +128,14 @@ public class AuthController {
         if (old != null) {
             old.invalidate();
         }
-        request.getSession(true).setAttribute(LoginUser.SESSION_KEY, loginUser);
+        HttpSession session = request.getSession(true);
+        session.setAttribute(LoginUser.SESSION_KEY, loginUser);
+        // P0-01: 使用 Spring Session 官方索引常量（非 "principalName" 字符串），
+        // 使 SPRING_SESSION.PRINCIPAL_NAME 列自动填充，支持按用户名撤销全部会话。
+        // 修复前的 "principalName" 属性名无法被 PrincipalNameIndexResolver 识别。
+        session.setAttribute(
+                FindByIndexNameSessionRepository.PRINCIPAL_NAME_INDEX_NAME,
+                loginUser.getUsername());
     }
 
     /**
