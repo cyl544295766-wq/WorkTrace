@@ -5,6 +5,11 @@ import { ElMessage } from 'element-plus'
 import { httpPost, ApiError } from '@/api/request'
 import { useUserStore } from '@/stores/user'
 
+// 与 sso-bridge.html 的门户来源规则一致，独立登录也可直接返回。
+const portal = new URL('/', window.location.href)
+portal.port = ['localhost', '127.0.0.1', '[::1]'].includes(portal.hostname) ? '5173' : ''
+const portalHome = portal.href
+
 const router = useRouter()
 const userStore = useUserStore()
 
@@ -42,6 +47,10 @@ async function logout(): Promise<void> {
     </div>
 
     <div class="navbar__right">
+      <a class="hub-return" :href="portalHome" referrerpolicy="no-referrer" aria-label="返回门户" title="返回门户">
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m7-7-7 7 7 7"/></svg>
+        <span>返回门户</span>
+      </a>
       <span class="navbar__user">
         <span class="navbar__avatar" aria-hidden="true">
           <el-icon :size="15"><User /></el-icon>
@@ -286,4 +295,13 @@ async function logout(): Promise<void> {
     transition: none;
   }
 }
+.hub-return {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  flex: none; min-height: 34px; padding: 0 11px; box-sizing: border-box;
+  font-size: 13px; font-weight: 600; line-height: 1.2; white-space: nowrap; text-decoration: none;
+  border: 1px solid color-mix(in srgb, currentColor 23%, transparent);
+  border-radius: 10px; color: #235ca6; background: color-mix(in srgb, currentColor 5%, transparent);
+}
+.hub-return:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
+.hub-return:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 </style>
