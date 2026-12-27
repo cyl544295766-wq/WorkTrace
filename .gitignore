@@ -33,3 +33,7 @@ deploy/.deploy.env
 .playwright-cli/
 .workbuddy/
 .zcode/
+
+# Local build or acceptance artifacts
+/web/assets/
+/web/sso-bridge.html
