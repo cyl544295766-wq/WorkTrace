@@ -32,6 +32,7 @@
       }
       if (!data.user?.id) throw new Error()
       localStorage.setItem('worktrace:user', JSON.stringify({ token:'', user:{ ...data.user, roles:[] } }))
+      try { if(data.visit)sessionStorage.setItem('lifedock.visit', JSON.stringify({id:data.visit,hub,at:Date.now(),key:'worktrace:user',user:app==='yuanqi'?null:data.user?.id})) } catch {}
       const record = params.get('record') || ''
       if (/^[pc][1-9]\d{0,15}$/.test(record)) return location.replace('/tasks?dockTask=' + record)
       location.replace(params.get('intent') === 'task' ? '/tasks?hub=task' : '/')
