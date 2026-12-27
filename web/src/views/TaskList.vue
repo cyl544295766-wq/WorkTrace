@@ -544,7 +544,32 @@ function buildTree(items: Task[]): Task[] {
   walk(roots, 0)
   return roots
 }
-onMounted(loadTasks)
+onMounted(async () => {
+  const route = router.currentRoute.value
+  const { dockTask, hub, scope, ...rest } = route.query
+  const record = typeof dockTask === 'string' && /^[pc][1-9]\d{0,15}$/.test(dockTask)
+    && Number.isSafeInteger(Number(dockTask.slice(1))) ? dockTask : null
+  if (dockTask !== undefined || hub === 'task' || scope !== undefined) {
+    if (await router.replace({ query: rest, hash: route.hash }) || disposed) return
+  }
+  if (record ? record.startsWith('p') : scope === 'PERSONAL') taskScope.value = 'PERSONAL'
+  const version = scopeVersion
+  const loadingTasks = loadTasks()
+  if (record) {
+    await loadingTasks
+    if (disposed || version !== scopeVersion || loadFailed.value) return
+    const task = findTask(Number(record.slice(1)))
+    if (task) openLogs(task)
+    else ElMessage.info('未找到该任务，请刷新列表')
+    return
+  }
+  if (hub !== 'task' || dockTask !== undefined) return
+  const answer = await ElMessageBox.prompt('请输入任务标题', '新建任务', {
+    confirmButtonText: '创建', cancelButtonText: '取消',
+    inputValidator: (value: string) => !!value?.trim() || '请输入任务标题',
+  }).catch(() => null)
+  if (answer && !disposed && version === scopeVersion) await addTask(null, answer.value)
+})
 
 /* ── 顶部筛选：状态 + 完成日期范围 ── */
 const statusFilter = ref('')
@@ -1378,7 +1403,7 @@ async function addTask(parentId: number | null, title = ''): Promise<boolean> {
   if (parentId != null && (!title.trim() || !findTask(parentId))) return false
   if (parentId == null) editing.value = null
   const created = await httpPost<ApiTask>('/tasks', {
-    title: parentId == null ? '新任务' : title.trim(),
+    title: title.trim() || '新任务',
     category: 'FEATURE', status: 0, priority: 1, progress: 0, actualHours: 0,
     parentId, isKey: 0,
     ...(parentId == null ? { taskScope: requestScope } : {}),
@@ -1415,8 +1440,10 @@ async function addTask(parentId: number | null, title = ''): Promise<boolean> {
     rowDepth.set(draft.id, 0)
     selectedId.value = draft.id
     tableRef.value?.setCurrentRow(draft)
-    editing.value = { id: draft.id, field: 'title' }
-    titleDraft.value = ''
+    if (!title.trim()) {
+      editing.value = { id: draft.id, field: 'title' }
+      titleDraft.value = ''
+    }
   }
   return true
 }

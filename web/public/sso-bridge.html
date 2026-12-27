@@ -32,7 +32,9 @@
       }
       if (!data.user?.id) throw new Error()
       localStorage.setItem('worktrace:user', JSON.stringify({ token:'', user:{ ...data.user, roles:[] } }))
-      location.replace('/')
+      const record = params.get('record') || ''
+      if (/^[pc][1-9]\d{0,15}$/.test(record)) return location.replace('/tasks?dockTask=' + record)
+      location.replace(params.get('intent') === 'task' ? '/tasks?hub=task' : '/')
     } catch {
       document.querySelector('p').textContent = '未能完成登录，请从门户重新进入'
       link.hidden = false

@@ -848,7 +848,7 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
           </div>
         </div>
         <div class="banner__actions">
-          <el-button size="large" class="btn-grad" :icon="Plus" @click="router.push('/tasks')">
+          <el-button size="large" class="btn-grad" :icon="Plus" @click="router.push({ path: '/tasks', query: { hub: 'task', scope: taskScope } })">
             新增任务
           </el-button>
           <el-button size="large" class="btn-ai" :icon="MagicStick" @click="router.push('/reports')">
@@ -929,7 +929,7 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
               <strong>{{ focusTasks.unfinished }}</strong> 项重点未完成 · 重点总数 {{ focusTasks.total }} 项
             </p>
           </div>
-          <RouterLink class="card__more" to="/tasks">查看全部 →</RouterLink>
+          <RouterLink class="card__more" :to="{ path: '/tasks', query: { scope: taskScope } }">查看全部 →</RouterLink>
         </div>
         <div class="focus-card__body">
           <div v-if="focusTasks.items.length" class="task-columns" aria-hidden="true">
@@ -964,7 +964,7 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
                 @click="toggleKeyRow(row)"
               />
               <div class="focus-name">
-                <RouterLink class="title" :title="row.title" to="/tasks">
+                <RouterLink class="title" :title="row.title" :to="{ path: '/tasks', query: { dockTask: (taskScope === 'PERSONAL' ? 'p' : 'c') + row.id } }">
                   <span v-if="row.depth > 0 && row.isKey === 1" class="key-star" aria-label="重点">★</span>
                   {{ row.title }}
                   <span v-if="row.hasChildren" class="focus-progress"
@@ -998,7 +998,7 @@ const vTilt: Directive<HTMLElement, { max?: number } | undefined> = {
             <p class="empty-focus__hint">
               {{ loadFailed ? '请点击上方重新加载后重试' : focusTasks.total ? `已完成 ${focusTasks.total} 项重点任务，重点标记会保留。` : '去任务管理点「设重点」，让关键事项浮到首页' }}
             </p>
-            <RouterLink v-if="!loadFailed" class="empty-focus__link" to="/tasks">
+            <RouterLink v-if="!loadFailed" class="empty-focus__link" :to="{ path: '/tasks', query: { scope: taskScope } }">
               {{ focusTasks.total ? '查看全部任务 →' : '去标记重点 →' }}
             </RouterLink>
           </div>
