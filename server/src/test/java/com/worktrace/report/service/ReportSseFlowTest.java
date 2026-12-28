@@ -243,6 +243,7 @@ class ReportSseFlowTest {
                 CREATE TABLE sys_user (
                   id BIGINT NOT NULL AUTO_INCREMENT, username VARCHAR(64) NOT NULL,
                   password VARCHAR(100) NOT NULL, nickname VARCHAR(64) DEFAULT NULL,
+                  status TINYINT(1) NOT NULL DEFAULT 1, last_login DATETIME(3) NULL,
                   create_time DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
                   PRIMARY KEY (id), UNIQUE KEY uk_sys_user_username (username)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4

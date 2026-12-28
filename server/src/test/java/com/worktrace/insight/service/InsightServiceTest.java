@@ -137,6 +137,14 @@ class InsightServiceTest {
     }
 
     @Test
+    void rejectsLongAnalysisEvenWithoutNumbers() throws Exception {
+        model.expect(requestTo(URL)).andRespond(withSuccess(response("稳步推进", "工作仍在推进中".repeat(5),
+                "确认后续步骤"), MediaType.APPLICATION_JSON));
+        assertEquals(InsightVO.SOURCE_RULES, service.getWorkInsight(1L, "COMPANY", false).source());
+        model.verify();
+    }
+
+    @Test
     void checksQuantitiesInHeadlineAndAdviceToo() throws Exception {
         model.expect(requestTo(URL)).andRespond(withSuccess(response("还有110项待办", "请按优先级推进工作",
                 "先处理110项任务"), MediaType.APPLICATION_JSON));

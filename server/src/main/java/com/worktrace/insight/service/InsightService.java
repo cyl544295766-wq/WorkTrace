@@ -54,8 +54,10 @@ public class InsightService {
     private static final String SYSTEM_PROMPT =
             "你是工作管理助手。根据用户任务统计生成简短的中文工作洞察。"
                     + "只输出一个 JSON 对象，不要输出任何其他文字或 Markdown 代码围栏，格式："
-                    + "{\"headline\":\"不超过12字的短标题\",\"para\":\"不超过32字的定性分析\","
-                    + "\"advice\":\"不超过18字的行动建议\"}。"
+                    + "{\"headline\":\"短标题\",\"para\":\"简短分析\",\"advice\":\"行动建议\"}。"
+                    + "标题限六字，分析只写一个短句限十六字，建议限十字。不要写复句或列举。"
+                    + "例如有进行中工作时可写{\"headline\":\"稳步推进\",\"para\":\"当前工作仍在推进中\",\"advice\":\"确认后续步骤\"}。"
+                    + "输出前检查并避开含数词的习惯用语，如‘进一步’‘下一步’‘统一’‘一起’。"
                     + "服务端会在分析前添加准确的数字事实，你只解释工作节奏并建议行动。"
                     + "所有输出字段均禁止数字、中文数词、百分比、日期及数量推算；时间用近期等定性描述。"
                     + "category.total 是该分类全部状态的累计总数，不是积压、待办或周期新增；"
@@ -355,7 +357,7 @@ public class InsightService {
         requestBody.put("messages", List.of(
                 Map.of("role", "system", "content", SYSTEM_PROMPT),
                 Map.of("role", "user", "content", userPrompt)));
-        requestBody.put("temperature", 0.6);
+        requestBody.put("temperature", 0.2);
         // 洞察是三段短文案（12+80+18 字），220 token 足够且硬性控成本
         requestBody.put("max_tokens", 220);
 
@@ -405,8 +407,11 @@ public class InsightService {
             throw new InvalidInsightException("洞察缺少文本字段 " + field);
         }
         String text = value.asText().strip();
-        if (text.codePointCount(0, text.length()) > maxLength || NUMBER.matcher(text).find()) {
-            throw new InvalidInsightException("洞察字段超长或包含未经验证的数量：" + field);
+        if (text.codePointCount(0, text.length()) > maxLength) {
+            throw new InvalidInsightException("洞察字段超长：" + field);
+        }
+        if (NUMBER.matcher(text).find()) {
+            throw new InvalidInsightException("洞察包含未经验证的数量：" + field);
         }
         return text;
     }
