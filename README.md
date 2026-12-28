@@ -4,6 +4,22 @@
 
 页面：首页 `/`、登录 `/login`、任务管理 `/tasks`、AI 报告生成 `/reports`；另有一个已实现但尚未挂路由的工作统计大屏 `Dashboard.vue`。数据库统一由 `docker-compose.yml` 管理，库内只保留 6 张在用表（设计稿中未实现的 14 张表已由 `12_drop_unused.sql` 裁剪）。
 
+## LifeDock 联调与当前进度
+
+独立使用可注册登录。门户授权后可从首页返回 LifeDock，在门户搜索任务、打开对应记录、查看截止提醒，并在清单确认后新建个人任务。工作范围和个人范围分别统计。门户报告按创建与状态变化事件统计，启用迁移前的旧变化无法还原。删除任务同时清除相关事件。
+
+| 场景 | 浏览器 | 后端 |
+| --- | --- | --- |
+| 单站开发 | localhost:5173 | localhost:8080 |
+| 门户联调 | localhost:5182 | localhost:8080 |
+| 生产同机 | 入口 8081 | 内部服务 8083 |
+
+**AI 使用路径**　首页查看工作洞察，报告页选择公司或个人范围，生成日报、周报或月报。支持流式显示、编辑、保存与回看。配置 `AI_API_KEY` 后再验收模型输出。洞察显示 RULES 时使用的是规则文案。AI 拆分子任务并选择写入、针对报告追问并局部改写仍待开发。
+
+**回归入口**　在 web 运行 `npm ci`、`npm test` 和 `npm run build`。在 server 运行 `mvn test`。按[后端测试说明](server/src/test/README.md)隔离数据库。重点核对跨范围切换、已完成任务的完成时间、未完成任务的新增与跟进，以及报告保存后的范围隔离。
+
+**新库注意**　开发 Compose 挂载原初始化脚本以及 15、17、18。存量库需另行迁移。启动应用前核对 [15 号账号状态迁移](server/db/15_sys_user_status.sql) 所需的 sys_user.status 和 last_login。若缺失，由有 ALTER 权限的数据库管理员在目标库执行该迁移。旧库还要核对 13、14 号补丁。16 号涉及历史会话清理，先评估影响。不要将空库初始化当成现有库升级过程。
+
 ## 技术栈
 
 | 层 | 选型 |
@@ -18,7 +34,7 @@
 
 ### 登录会话（`auth`）
 
-- `POST /api/auth/login`（演示账号 `admin` / `admin123`）、`GET /api/auth/info`
+- `POST /api/auth/login`、`GET /api/auth/info`
 - 会话为 HttpOnly Cookie + Spring Session JDBC（默认 7 天），前端不能伪造登录态
 - 前端 Pinia `user` store（localStorage 持久化，仅驱动路由守卫与 UI）；「退出登录」调用 `POST /api/auth/logout` 使当前服务端会话失效，并清理本地登录状态
 
@@ -149,7 +165,7 @@ docker compose restart mysql
 mysql_tzinfo_to_sql /usr/share/zoneinfo | mysql -u root -p mysql
 ```
 
-`08_sys_seed.sql` 会创建应用账号 `wt_app`（密码 `WorkTrace_App_2026!`）；`10_sys_user.sql` 创建演示账号 `admin`（密码 `admin123`，明文，仅供登录模块联调，生产必须改存 BCrypt 哈希并替换密码）。
+本地开发账号初始化见 08 和 10 号 SQL。生产应使用独立凭据，禁用演示账号。
 
 **存量库升级**（已建过表的开发机/服务器）：`CREATE TABLE IF NOT EXISTS` 对已存在的表不生效，需执行 `server/db/11_biz_tables.sql` 头部注释里的 `ALTER`（补 `parent_id`/`category`/`finish_time`/`progress` 等历史列）并单独 `CREATE TABLE biz_task_log`；`is_key` 列直接跑幂等脚本 `server/db/13_task_is_key.sql`，`task_scope` 列直接跑 `server/db/14_task_scope.sql`（均重复执行安全，**14 含 ALTER、需 root/DBA 账号**，`wt_app` 无 DDL 权限）。生产迁移的备份、执行顺序、核对与回退见 **[deploy/MIGRATION-task-scope.md](deploy/MIGRATION-task-scope.md)**。
 
@@ -173,7 +189,7 @@ SELECT CONVERT_TZ('2026-11-03 00:00:00', 'UTC', 'Asia/Shanghai');
 ```bash
 cd server
 export DB_USERNAME=wt_app
-export DB_PASSWORD='WorkTrace_App_2026!'
+# 先在当前终端安全注入 DB_PASSWORD
 mvn spring-boot:run
 ```
 
@@ -256,8 +272,8 @@ npm run preview
 | 配置 | 默认值 | 说明 |
 |---|---|---|
 | `DB_USERNAME` | `wt_app` | 数据库账号（Docker 下主机为 `%`，见 `docker/mysql-init/09_docker_app_user.sql`） |
-| `DB_PASSWORD` | dev: `WorkTrace_App_2026!`；prod: 无默认值 | 生产必须注入 |
-| `MYSQL_ROOT_PASSWORD` | `WorkTrace_Root_2026!` | 容器 root 密码，可在根目录 `.env` 覆盖 |
+| `DB_PASSWORD` | 按环境注入 | 生产使用独立数据库凭据 |
+| `MYSQL_ROOT_PASSWORD` | 本地 Compose 配置 | 仅用于数据库管理 |
 | 数据库地址 | `127.0.0.1:3306` | Docker 端口映射，仅发布到本机回环 |
 | `server.address` | `127.0.0.1` | 单机部署，由反向代理暴露 |
 | `server.port` | `8080`（dev 默认） | 服务器经 `worktrace.env` 覆盖为 `SERVER_PORT=8083` + `SERVER_ADDRESS=0.0.0.0`（Monevo 内网直连用），公网入口仍是 nginx :8081 |
@@ -279,7 +295,7 @@ npm run preview
 - 状态/优先级/类型为**白底芯片标签**（同色细描边 + 圆点 + 加深文字；状态/优先级药丸形、类型圆角芯片），在父/子/孙分层底色上层次清晰；进度条青绿、满格绿
 - 历史的深青 `tokens.css` 主题已随页面重构移除
 
-## 已验证
+## 早期验证记录（用例数仅对应当时版本）
 
 - **数据库（Docker）**：`docker compose up -d mysql` 按 `00–12` 脚本完成初始化，容器 `worktrace-mysql`（MySQL 8.4.13）`healthy`；6 张表（`sys_user`、`biz_task`、`biz_task_log`、`biz_report`、`SPRING_SESSION` ×2）引擎/排序规则一致、时区表可用（`CONVERT_TZ` 返回 `+08:00`）、`wt_app`@`%` 权限正确。
 - **本轮回归**：`InsightServiceTest` 19 项 + `TaskServiceTest` 20 项单元测试通过；`TaskScopeTransactionTest` 3 项在独立临时 MySQL 容器中通过，覆盖整树迁移、子任务拒绝、真实 UPDATE 后异常回滚。运行方法见 [后端测试说明](server/src/test/README.md)。前端重点任务 11 项、范围切换 10 项测试及构建通过，范围测试直接覆盖组件的创建晚返回与切换行为。
@@ -297,4 +313,4 @@ npm run preview
 4. 数据库从设计稿 19 张裁剪至 6 张（`12_drop_unused.sql`，线上已于 2026-11-05 同步删除）；被裁表的 DDL 仍保留在 `02–08` 分片中，未来实现某功能时把该表从 `12` 的 `DROP` 列表移除即可。
 5. `biz_task_log` 与 `biz_task` 的 `parent_id` / `category` / `finish_time` / `progress` / `is_key` / `task_scope` 为后加能力：全新库由 `11_biz_tables.sql` 直接建全，**存量库需执行该文件头部注释中的 `ALTER`**；`is_key`、`task_scope` 另有幂等脚本 `13_task_is_key.sql`、`14_task_scope.sql` 可直接跑（14 需 root/DBA，生产步骤见 `deploy/MIGRATION-task-scope.md`）。
 6. Element Plus 全量注册，主包 `index` 约 1.2MB（gzip 约 390KB，含 EP 全量组件与样式），构建有「>500KB」体积提示但成功；在意体积可改按需引入或 `manualChunks` 分包。
-7. 演示账号 `admin/admin123` 为明文比对（登录联调用），生产必须改存 BCrypt 哈希并替换密码。
+7. 登录兼容历史演示数据，生产账户应使用 BCrypt，避免保留明文密码。

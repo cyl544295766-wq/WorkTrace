@@ -47,6 +47,9 @@ services:
       - ./server/db/10_sys_user.sql:/docker-entrypoint-initdb.d/10_sys_user.sql:ro
       - ./server/db/11_biz_tables.sql:/docker-entrypoint-initdb.d/11_biz_tables.sql:ro
       - ./server/db/12_drop_unused.sql:/docker-entrypoint-initdb.d/12_drop_unused.sql:ro
+      - ./server/db/15_sys_user_status.sql:/docker-entrypoint-initdb.d/15_sys_user_status.sql:ro
+      - ./server/db/17_portal_history.sql:/docker-entrypoint-initdb.d/17_portal_history.sql:ro
+      - ./server/db/18_portal_grants.sql:/docker-entrypoint-initdb.d/18_portal_grants.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
       interval: 5s

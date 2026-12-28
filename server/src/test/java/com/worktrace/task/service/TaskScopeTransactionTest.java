@@ -71,6 +71,11 @@ class TaskScopeTransactionTest {
                   finish_time DATETIME(3), create_time DATETIME(3), update_time DATETIME(3)
                 ) ENGINE=InnoDB
                 """);
+        jdbc.execute("CREATE TABLE sys_user(id BIGINT PRIMARY KEY)");
+        jdbc.execute("INSERT INTO sys_user VALUES(100)");
+        var sql = new org.springframework.core.io.FileSystemResource("db/17_portal_history.sql");
+        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(sql).execute(dataSource);
+        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(sql).execute(dataSource);
         MybatisConfiguration configuration = new MybatisConfiguration();
         configuration.setMapUnderscoreToCamelCase(true);
         // 与生产 application.yml 一致：关闭会话级一级缓存（B2，杜绝同事务内陈旧读）
@@ -119,6 +124,34 @@ class TaskScopeTransactionTest {
         proxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(dataSource),
                 new AnnotationTransactionAttributeSource()));
         service = (TaskService) proxy.getProxy();
+    }
+
+    @Test
+    void portalRetryAndHistoricalTransitions() throws Exception {
+        var api = new com.worktrace.task.web.PortalTaskController(jdbc, service);
+        var session = new org.springframework.mock.web.MockHttpSession();
+        session.setAttribute("LOGIN_USER", new com.worktrace.auth.dto.LoginUser(100L,"test","test"));
+        var command = new com.worktrace.task.web.PortalTaskController.Command(UUID.randomUUID(),"portal","","PERSONAL");
+        var tx = new org.springframework.transaction.support.TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        var first = tx.execute(t -> api.create(command,session));
+        var replay = tx.execute(t -> api.create(command,session));
+        assertEquals(first.data(),replay.data());
+        assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM biz_task WHERE title='portal'",Integer.class));
+        jdbc.update("UPDATE biz_task SET status=2 WHERE id=10");
+        jdbc.update("UPDATE task_status_event SET changed_at='2026-12-18 11:00:00' WHERE task_id=10 AND status=2");
+        jdbc.update("UPDATE biz_task SET status=1 WHERE id=10");
+        jdbc.update("UPDATE task_status_event SET changed_at='2026-12-23 12:00:00' WHERE task_id=10 AND old_status=2");
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(api).build();
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get("/api/tasks/status-events?from=2026-12-21&to=2026-12-27&page=1").session(session))
+            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.records[0].oldStatus").value(2))
+            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.records[0].taskId").value(10));
+        var day = java.time.LocalDate.of(2026,12,18);
+        assertTrue(api.events(day,day,1,session).data().toString().contains("status=2"));
+        assertTrue(api.events(day.plusDays(5),day.plusDays(5),1,session).data().toString().contains("oldStatus=2"));
+        session.setAttribute("LOGIN_USER", new com.worktrace.auth.dto.LoginUser(999L,"other","other"));
+        assertTrue(api.events(day,day,1,session).data().toString().contains("total=0"));
     }
 
     private void seed(Long id, Long userId, Long parentId) {
