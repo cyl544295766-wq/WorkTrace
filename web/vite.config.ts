@@ -19,7 +19,7 @@ export default defineConfig({
     proxy: {
       // 前端请求 /api/** 时转发给本地后端，规避开发期跨域
       '/api': {
-        target: 'http://localhost:8080',
+        target: process.env.WORKTRACE_PROXY_TARGET || 'http://localhost:8080',
         changeOrigin: true,
         // 后端本身就以 /api 为前缀，无需 rewrite 去掉前缀；
         // 若后端没有 /api 前缀，改为：

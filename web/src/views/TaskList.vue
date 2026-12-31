@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SplitTask from '@/components/SplitTask.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox, type TableInstance } from 'element-plus'
 import {
@@ -1953,9 +1954,26 @@ async function batchDelete(): Promise<void> {
     batchDeleting.value = false // 无论成功/失败/异常/取消都释放按钮状态
   }
 }
+const splitParent=ref<{parent:number;scope:string;title:string}>()
+watch(taskScope,()=>{splitParent.value=undefined})
+function splitTask(row:Task){
+  if(composer.value||pendingSaves.has(row.id)){
+    ElMessage.warning('请先保存当前修改，再拆解任务')
+    return
+  }
+  splitParent.value={parent:row.id,scope:taskScope.value,title:row.title}
+}
+async function refreshSplit(id:number){
+  const epoch=scopeVersion
+  await loadTasks()
+  if(disposed||epoch!==scopeVersion||loadFailed.value||byFinishTime.value)return
+  const parent=findTask(id)
+  if(parent?.children.length&&!expandedIds.value.has(id))toggleExpand(parent)
+}
 </script>
 
 <template>
+  <SplitTask v-if="splitParent" v-bind="splitParent" @close="splitParent=undefined" @refresh="refreshSplit" />
   <div class="task-page">
     <div class="page-header">
       <div class="page-header__text">
@@ -2185,6 +2203,7 @@ async function batchDelete(): Promise<void> {
                 >
                   {{ doneCount(row as Task) }}/{{ (row as Task).children.length }} 子任务
                 </el-tag>
+                <el-button link type="primary" size="small" :aria-label="'拆解任务 '+row.title" @click.stop="splitTask(row as Task)">AI 拆解</el-button>
                 <button type="button" class="quick-add" title="添加子任务"
                   :aria-label="'为' + row.title + '添加子任务'" :disabled="composer?.busy"
                   @click.stop="openComposer(row.id)">

@@ -10,6 +10,7 @@ import jakarta.validation.constraints.Size;
 public record ReportContentReq(
         @NotBlank(message = "报告内容不能为空")
         @Size(max = 30_000, message = "报告内容过长（上限 3 万字符）")
-        String content
+        String content,
+        String expected
 ) {
 }

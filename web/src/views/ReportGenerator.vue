@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ReportEditor from '@/components/ReportEditor.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -123,9 +124,40 @@ const viewContent = ref('')
 /** 渲染 + 消毒：markdown-it 已禁 raw html，DOMPurify 再兜一层（v-html 安全） */
 const viewHtml = computed(() => DOMPurify.sanitize(md.render(viewContent.value || '')))
 
+let opening = 0
+const editingHistory=ref(false)
+const savingHistory=ref(false)
+async function saveHistory(){
+  const row=viewReport.value
+  if(!row||savingHistory.value)return
+  savingHistory.value=true
+  try{
+    const saved=await httpPut<BizReport>('/reports/'+row.id,{content:viewContent.value,expected:row.content})
+    if(viewReport.value?.id!==row.id)return
+    viewReport.value=saved
+    if(report.value?.id===row.id && content.value===report.value.content){
+      report.value=saved
+      content.value=saved.content
+    }
+    ElMessage.success('报告修改已保存')
+    void loadHistory()
+  }catch{ /* 保留当前草稿 */ }
+  finally{savingHistory.value=false}
+}
+async function closeHistory(done:()=>void){
+  if(savingHistory.value)return
+  if(viewContent.value!==viewReport.value?.content){
+    try{await ElMessageBox.confirm('尚有未保存的修改，确定放弃吗？','关闭报告')}catch{return}
+  }
+  done()
+}
 async function openView(item: ReportItem): Promise<void> {
+  const version=++opening
   try {
-    viewReport.value = await httpGet<BizReport>(`/reports/${item.id}`)
+    const data = await httpGet<BizReport>('/reports/'+item.id)
+    if(version!==opening)return
+    editingHistory.value=false
+    viewReport.value=data
     viewContent.value = viewReport.value?.content ?? ''
     viewDrawer.value = true
   } catch {
@@ -157,7 +189,7 @@ async function removeReport(item: ReportItem): Promise<void> {
 
 /** 请求中止控制器：页面卸载时中断未完成的流 */
 let abortController: AbortController | null = null
-onUnmounted(() => abortController?.abort())
+onUnmounted(() => {opening++;abortController?.abort()})
 
 /**
  * 解析一条 SSE 事件块（以空行分隔的多行文本）。
@@ -189,6 +221,10 @@ async function generateReport(): Promise<void> {
     return
   }
 
+  if(saving.value||generating.value)return
+  if(report.value && report.value.content!==content.value){
+    try{await ElMessageBox.confirm('当前草稿尚未保存，确定重新生成吗？','重新生成')}catch{return}
+  }
   generating.value = true
   content.value = ''
   // 先放一个骨架对象，让结果卡片在流式输出期间就出现
@@ -238,6 +274,7 @@ async function generateReport(): Promise<void> {
     const decoder = new TextDecoder('utf-8')
     let buffer = '' // SSE 事件以空行(\n\n)分隔；最后一段可能不完整，留待下一轮
     let failed: string | null = null
+    let generatedText = ''
     let partialSaved = false // 流中断但后端已保全部分内容落库
 
     while (true) {
@@ -288,6 +325,7 @@ async function generateReport(): Promise<void> {
           void loadHistory() // 新记录入列
         } else {
           // 默认 message 事件：增量 Markdown 文本块 → 打字机追加
+          generatedText += data
           content.value += data
         }
       }
@@ -295,6 +333,12 @@ async function generateReport(): Promise<void> {
       if (failed) break
     }
 
+    if(report.value?.id){
+      const draft=content.value
+      const original=await httpGet<BizReport>('/reports/'+report.value.id)
+      if(content.value===draft && draft===generatedText) content.value=original.content
+      report.value=original
+    }
     if (partialSaved) {
       ElMessage.warning('生成中断，已把部分内容保存到历史记录，可在编辑后「保存修改」')
     } else if (failed) {
@@ -324,8 +368,10 @@ async function saveEdit(): Promise<void> {
   }
   saving.value = true
   try {
-    await httpPut(`/reports/${report.value.id}`, { content: content.value })
-    report.value = { ...report.value, content: content.value }
+    const row=report.value
+    const saved=await httpPut<BizReport>('/reports/'+row.id,{content:content.value,expected:row.content})
+    if(report.value?.id!==row.id)return
+    report.value=saved
     ElMessage.success('修改已保存到历史记录')
     void loadHistory() // 列表摘要同步刷新
   } catch {
@@ -446,13 +492,8 @@ function exportView(): void {
         </div>
       </template>
 
-      <el-input
-        v-model="content"
-        type="textarea"
-        :rows="16"
-        resize="vertical"
-        placeholder="AI 正在流式生成报告，文字会实时出现在这里…"
-      />
+      <ReportEditor v-if="!generating" v-model="content" :report-id="report.id" :disabled="saving"/>
+      <el-input v-else v-model="content" type="textarea" :rows="16" placeholder="AI 正在流式生成报告…" />
 
       <div class="result-actions">
         <el-button type="primary" :icon="Check" :disabled="generating" :loading="saving" @click="saveEdit">
@@ -529,13 +570,19 @@ function exportView(): void {
     <!-- 查看报告：Markdown 渲染抽屉（markdown-it + DOMPurify） -->
     <el-drawer
       v-model="viewDrawer"
-      size="60%"
+      size="min(820px, 96vw)" :before-close="closeHistory"
       :title="`${TYPE_LABEL[viewReport?.reportType ?? ''] ?? '报告'} · ${viewReport?.startDate ?? ''} 至 ${viewReport?.endDate ?? ''}`"
     >
       <div class="view-meta">
         AI 模型：{{ viewReport?.aiModel }} · 生成于 {{ (viewReport?.createTime ?? '').replace('T', ' ').slice(0, 16) }}
       </div>
-      <div class="view-body" v-html="viewHtml" />
+      <el-button v-if="!editingHistory" @click="editingHistory=true">追问与局部改写</el-button>
+      <template v-if="editingHistory && viewDrawer && viewReport">
+        <ReportEditor :key="viewReport.id" v-model="viewContent" :report-id="viewReport.id" :disabled="savingHistory"/>
+        <el-button type="primary" :loading="savingHistory" :disabled="viewReport.content===viewContent" @click="saveHistory">保存修改</el-button>
+        <el-button @click="editingHistory=false">查看排版</el-button>
+      </template>
+      <div v-else class="view-body" v-html="viewHtml" />
       <div class="result-actions">
         <el-button :icon="CopyDocument" @click="copyView">复制 Markdown</el-button>
         <el-button type="success" :icon="Download" @click="exportView">导出 Markdown</el-button>

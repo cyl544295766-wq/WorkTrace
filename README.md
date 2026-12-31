@@ -316,3 +316,11 @@ npm run preview
 5. `biz_task_log` 与 `biz_task` 的 `parent_id` / `category` / `finish_time` / `progress` / `is_key` / `task_scope` 为后加能力：全新库由 `11_biz_tables.sql` 直接建全，**存量库需执行该文件头部注释中的 `ALTER`**；`is_key`、`task_scope` 另有幂等脚本 `13_task_is_key.sql`、`14_task_scope.sql` 可直接跑（14 需 root/DBA，生产步骤见 `deploy/MIGRATION-task-scope.md`）。
 6. Element Plus 全量注册，主包 `index` 约 1.2MB（gzip 约 390KB，含 EP 全量组件与样式），构建有「>500KB」体积提示但成功；在意体积可改按需引入或 `manualChunks` 分包。
 7. 登录兼容历史演示数据，生产账户应使用 BCrypt，避免保留明文密码。
+
+## B05 与 B06 · 工作助手（2026-12-29 本地验收）
+
+任务列表每行可点「AI 拆解」。核对父任务，输入“周五前发布新版”，生成预览后编辑并勾选，五分钟内确认。预览使用当前用户与会话，重启服务后失效。提交在同一事务中完成，继承父任务范围。若结果不明确，先刷新核对，不要直接重新生成提交。
+
+新报告生成后可直接追问和改写。历史报告从「查看」进入「追问与局部改写」。追问发送已保存报告（前 12000 字）、同一用户和范围内的周期任务（最近更新 80 条标题）和跟进（最近 40 条，每条 240 字），材料截断会提示。引用基于当前可查的周期记录，不是历史快照。点击引用可查看跟进。改写只发送选区（最多 4000 字）和要求，预览后仅替换选区，仍需手动保存。若其他页面已修改原报告，请保留草稿并重新核对。
+
+沿用后端 AI_API_KEY、AI_MODEL、AI_BASE_URL。前端本地代理可通过 WORKTRACE_PROXY_TARGET 指定。web/scripts/assistant-check.cjs 仅供本机 18652 端口连接临时工作库时使用，需 Chrome、playwright-core 和 WT_LIVE_DISPOSABLE=1。脚本创建虚构账号和任务，调用真实模型进行拆解、生成周报、追问和选区改写。

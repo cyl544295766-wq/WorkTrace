@@ -112,7 +112,9 @@ public class ReportController {
         if (user == null) {
             return Result.fail(Result.UNAUTHORIZED, "未登录或会话已过期");
         }
-        BizReport report = reportService.updateContent(user.getId(), id, req.content().strip());
+        BizReport report = req.expected()==null
+                ? reportService.updateContent(user.getId(), id, req.content())
+                : reportService.saveIfUnchanged(user.getId(), id, req.content(), req.expected());
         if (report == null) {
             return Result.fail(Result.NOT_FOUND, "报告不存在或无权操作");
         }
